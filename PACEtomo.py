@@ -6,16 +6,37 @@
 #               More information at http://github.com/eisfabian/PACEtomo
 # Author:       Fabian Eisenstein
 # Created:      2021/04/16
-# Revision:     v1.9.3
-# Last Change:  2026/10/15: fixed the switchAli re-anchor taking the View at the start tilt with the image shift left over from the last data target of the previous branch (reanchorTrackingAtSwitch did not set the image shift before the View), which put the View off the tracking area and produced a large, then propagated, alignment error
-#               2026/09/30: tiltToBreaks now logs the splitting of a large tilt swing (header line plus one line per segment), so the split is visible in the log - the tilt angles of the series (e.g. 48/51/-48/-51 degrees) are not limited by swingBreakAngle, only the stage move is
+# Revision:     v1.10.6
+# Last Change:  2026/11/26: restored freeStartTilt (removed on 2026/10/29) and set previewAli back to True. Both were present in the last known-stable version (4ec8c09) and their absence is the most likely cause of the reported "target drifting out of the field of view" during acquisition. freeStartTilt takes startTilt, startTilt - step and startTilt + step as the first three exposures so the first branch switch happens at the smallest angles (2 * step), when both early branches still align to the startTilt reference - without it the first large branch switch starts from the unverified startTilt setpoint and the accumulated error carries into every following tilt. previewAli = True re-enables aligning the first Record image to the saved Preview reference at the start tilt, which is the anchor every other image is chained to. The tilt scheme logger (tiltSchemeOrder/logTiltScheme) and the recovery-path branch-loop bookkeeping (loopOffset/loopImg/loopSubstep and the re-take of the initial exposures) now account for freeStartTilt again.
+#               2026/10/31: removed the STOP detection marker entirely. It wrote the run directory into the persistent variable PACEtomoRunning at the start of every run and cleared it at the end, and a leftover marker at the next start was taken as proof that the previous run had been STOPped - the batch was then ended with EndAcquireAtItems. In a real run that fired on a group whose predecessor had ended perfectly normally (the ZLP refinement succeeded and the series completed), so the batch stopped after the first group. The design cannot work: the marker distinguishes nothing, because any early exit - a STOP, but equally a crash, an abort, a SerialEM restart, or simply a run that ended in a way that skipped the cleanup - leaves the same trace, and the response to a false positive is to kill every remaining group. A missed STOP only costs one unwanted group, which End Nav in the Camera & Script panel handles properly anyway, so the marker is gone: no setRunMarker, clearRunMarker or checkInterruptedRun, and no PACEtomoRunning. If a stale PACEtomoRunning variable exists from an older version it is now simply ignored. To stop a batch, use End Nav.
+#               2026/10/31: the unconditional flash before the first group is gone - flashInterval alone decides, in every run. One run of this script is one target group, and a group is often repeated within minutes for reasons that have nothing to do with time: a STOP and a new Acquire at Items after noticing a wrong setting, re-collecting a single group, a crash and restart. Flashing on each of those wears the FEG tip for no benefit, since only minutes have passed. The only remaining exception is the very first flash ever, when PACEfegTime does not exist yet and the age of the emission is genuinely unknown; after that the interval rules. checkColdFEG() lost its firstGroup parameter, and a Krios that is not advised to flash now logs that every time, so "not advisable" is never silent.
+#               2026/10/31: autofocus no longer saves frames at ANY of its call sites. Only the fine Z correction disabled frame saving; the per-group focus correction in Tilt(), the full autofocus that sets focus0 before the tilt section, and measureGeo all ran autofocus with the Record set's normal frame saving, so every focus image they take was written to the frame folder - dozens of exposures per series, none of which is data and none of which anything ever reads. disable_record_frame_saving() is now the general disable_frame_saving(area), each call site wraps its autofocus in try/finally and restores the camera set afterwards, and the old name is kept as an alias. This matters more with trackInView, where the tracking target acquires in View but still autofocuses in Record - without this, the tracking target's series would still write frames for every focus correction even though its data frames are off.
+#               2026/10/31: the FEG flash was moved a second time, to the very start of the run before the first image is taken. The previous placement was at the start of the target group but still AFTER the fresh-run Tilt(startTilt) call, which takes the group's first image - so the flash landed inside the first tilt series, on an emission the start-tilt anchor had already been acquired with. Every other image is chained to that anchor, and the group's first image is the worst possible one to have on the old emission. It now sits right after the run file is created, before ### Initial actions, so both the fresh-run and the resumed-run paths pass through it before any exposure.
+#               2026/10/31: the FEG flash moved from the end of each tilt series to the start of each target group, and flashInterval now defaults to 1 h. One run of this script is one target group (one Acquire at Items pass), so flashing there means every tilt series in the group is acquired under one emission - the old hook ran at the end of the i-loop, i.e. between two targets of the same group, so a flash there changed the emission for the targets that followed it. The first group of a fresh run is flashed unconditionally (an emission that has been sitting for an unknown time should not start a series); a resumed run only flashes when the interval is up, since it continues an acquisition that already began. On a Krios the interval is still not used - SerialEM's FlashingAdvised decides, because a flash that is not advisable cannot be forced there - and checkColdFEG now logs the skip so "no flash" is distinguishable from "not reached". fegSettleTime 5 -> 3 min; with the flash at the group start and the ZLP refinement at the group end, that much settling normally happens inside the acquisition anyway. The dewar-refill flash in checkFilling is unchanged.
+#               2026/10/31: two new options, both off by default so the classic scheme is untouched. (1) trackInView acquires the tracking target (target 1) in the View low dose area instead of Record. The tracking target exists to be tracked, not to be reconstructed: View has the larger field of view, so the same specimen movement is a smaller fraction of the frame and the correlation is far less likely to run out of overlap, and the same image shift is a smaller fraction of the View frame. Everything that followed the target's area implicitly now follows it explicitly (setTrack/resetTrack use a new trackArea(), the minCounts check uses the target's own exposure, resetISAlignToLimit measures in the target's area because ReportImageShift is area-adjusted), and the parts that only make sense for a Record series are skipped for it: the Preview (tgtfile) reference is not aligned to (a Record-mag image of another area is the unreliable cross-mag match this mode avoids - the saved View reference is the anchor), previewAli Pv2V and the Preview verification are skipped, CtfFind/Ctfplotter and refineGeo are skipped (the defocus search range comes from the Record settings, so a View fit is meaningless and a bad value would overwrite z0 for every target). Per its stated purpose the tracking series keeps its .mrc - it is the alignment chain and the resume anchor - but frame saving is turned off for it, and delFinalStack never deletes it since without frames there would be nothing to regenerate it from. trackInView is not overridden for a defocus task: autofocus and acquisition are separate exposures, so the tracking target's focus is measured in Record at its own position (G -1 -1 / G 1 -1) while its tilt series is still acquired in View. What is skipped for it is CTF fitting and refineGeo, whose search range comes from the Record defocus settings and does not apply to a View image. Separately, every autofocus that is meant to measure at the tracking target now passes #A = -1 (Record area): the bare G(-1) or G() would focus with the Focus area (F) conset, a DIFFERENT position on the specimen, which was wrong for the group focus correction in Tilt(), for the full autofocus that sets focus0, and for measureGeo where the image shift had just moved to a geometry point. (2) viewPasses (default 2) makes every switchAli View alignment iterate: each pass after the first takes a NEW View image from the corrected position and aligns that, because re-aligning the same image would impose the same correction twice. The first pass brings the target into the field, the second measures what the first left over, which is the cheap robustness win at the branch switch where the stage has just swung from the far end of the other branch.
+#               2026/10/31: the target centring at the start tilt now gets several refining attempts instead of one retry, so a marginally failed target is not skipped over a reference match that a second look would have fixed. New setting tgtAlignTries (default 5) is the attempt count, and tgtAlignTol is now only a stopping criterion: meeting it ends the attempts early, missing it buys another one, and only running out of attempts skips a data target (the tracking target only warns). The old loop had a single hardcoded retry that RESET the image shift to the nominal setpoint and re-applied the target shift before aligning again, which threw away the correction that had just been measured - AlignTo reports the residual of the image it is given, so the retry re-measured essentially the same number and could only ever help by luck. Now the best attempt is kept and every subsequent attempt restarts from it, so the alignment refines and a wandering correlation cannot drag the target away from the closest position already reached; if nothing reaches the tolerance, the best attempt is restored before the target is marked for skipping. The tracking-target verification before the acquisition uses the same attempt count (it had its own hardcoded 2) and already refined this way.
+#               2026/10/30: three defaults were retuned on scope and are now the script defaults: maxDefocus -4 -> -5 (deeper high end of the per-target defocus range), delayTilt 0.3 -> 1 s (more drift settling after every tilt move, which the higher-tilt drift made worthwhile) and tgtAlignTol 800 -> 1200 nm (the target centring during setup is accepted at a larger residual, so fewer targets are skipped for a reference-image match that is only marginally worse than the tolerance). With these the acquisition was verified stable on scope. The settings block was also re-aligned: every comment starts in the same column and the leftover tabs are gone, so the block can be diffed by eye.
+#               2026/10/30: added a DESIGN CONTRACTS block after the settings, recording the two rules this script has violated before with a quiet failure that looked like a physics problem: (1) a correction that repairs a shared offset is propagated to everything that shares it, unconditionally - withholding it leaves target 1 on its reference and every other target off by exactly that amount, so a poor-but-consistent alignment is better than a split - and a suspicious correction is reported, never dropped; the only legitimate restriction is the branch, because each branch is anchored separately; (2) alignTo() is a same-magnification command and must never be routed to AlignBetweenMags, because every call site compares images of the same low dose area and SerialEM rejects that command for same-mag/same-camera images. Both were violations of exactly these contracts (the gated switchAli propagation, and the upstream v1.9.3 routing in alignTo). The README has a matching "Design notes for maintainers" section.
+#               2026/10/30: two fixes for problems seen in a real run. (1) Pressing STOP in the Camera & Script panel stopped only the current target group and the Navigator went on with the next one, because SerialEM ends just that item and continues the pass. A Python script gets no hook for STOP (OnStopCallFunc is not available from Python, and STOP kills the script thread, so nothing runs afterwards), so the interruption is now detected at the START of the next run: a persistent marker is set while a run is in progress and emptied when it finishes normally, and a marker still holding this directory means the previous run was stopped - the Navigator acquisition is then ended with EndAcquireAtItems(1) so the batch really stops. The marker carries the directory, so a STOP in an unrelated session does not kill another one. (2) alignTo no longer routes to AlignBetweenMags. That routing came in with upstream v1.9.3 and fired on a >10% pixel-size difference alone, but every one of its call sites compares images of the SAME low dose area, and SerialEM rejects AlignBetweenMags for same-mag/same-camera images ("the reference image must have a larger field of view than the other in both dimensions"). The pixel-size difference it reacted to was not a magnification difference at all - the virtual references of PACEtomo_targetsFromMontage report a pixel size that is off by more than 10% - so every alignment produced two script errors and a warning before falling back to the AlignTo it should have called directly. The helper is back to the plain sem.AlignTo it was before v1.9.3; the two real cross-magnification alignments (Preview to View) call AlignBetweenMags directly and are unaffected.
+#               2026/10/30: switchAli propagated NOTHING for view-only targets files, which is the common case. The propagation was gated on the tracking target having a Preview reference; with PACEtomo_targetsFromMontage (onlyView) the targets file has only viewfile entries, so the gate always tripped and the re-anchor corrected the tracking target alone - every data target stayed at the un-corrected position, off by the exact amount the tracking target was corrected. The propagation is now unconditional again, as in the version this behaviour was validated on: the re-anchor correction belongs to the whole group, because every target's image shift is chained to the tracking target's. It is not withheld either when the reference match misses tgtAlignTol, since dropping it would leave the tracking target and the data targets at DIFFERENT positions - a poor but consistent alignment is better, so a bad match is now reported instead. The propagation is limited to the branch that was just anchored (pn): each branch is anchored separately and each anchor measures that branch's own setpoint, so also shifting the other branch would overwrite a value it measured independently. A correction larger than imageShiftLimit is reported as a probable bad match but still propagated.
+#               2026/10/29: switchAli now re-anchors the tracking target on the first image of BOTH branches, not only at the branch change. The old hook fired on `pn != prevPn`, and the positive branch's previous tilt is the start tilt itself, so +step was never re-anchored: its first image started from the setpoint inherited from the 0 deg alignment and nothing checked it, while -step was re-anchored against the saved references. In the logs this is the branch asymmetry (the positive branch accumulating several times the alignment error of the negative one over the same range, z0 running to 14 um where the negative branch stayed flat). The hook is now keyed on "this branch has not been anchored yet" (anchoredPns), runs before the tilt section so the stage still takes its normal backlash approach, and skips the extra startTilt verification when the branch continues directly from the startTilt image (the plus branch), where that setpoint was just established. reanchorTrackingAtSwitch was renamed to reanchorTracking and gained verifyAtStart for that.
+#               2026/10/29: two hardware defaults were changed for this stage: slowTilt is on, so the positive branch gets the same backlash approach (one step back, then to the tilt) that the negative branch always does, and imageShiftLimit is back at SerialEM's own 15 um instead of raising the property to 20 um. Targets whose image shift would exceed imageShiftLimit - alignLimit are skipped during target setup, so the second change moves that cut-off from 19.5 um to 14.5 um.
+#               2026/10/29: saving the log can no longer stall an unattended run (new helper saveLog): SaveLog() without a filename asks the user for one when no log file is defined yet, which in the middle of an Acquire at Items pass stops the batch. It now saves to the defined file if there is one, and otherwise to "<curDir>/<YYYYmmdd_HHMMSS>_PACEtomo_v<version>.log" (the ".log" is passed explicitly because SaveLog strips an extension before appending its own). Used at the end of a run and in the ZLP abort path.
+#               2026/10/29: the fine Z correction always measures in the Record low dose area at standard focus (EucentricFocus), and on the way out sets standard focus AGAIN while still in R, then switches to V - in that order, so the View area's low dose defocus offset applies on top of standard focus instead of being shifted with it. It no longer restores the previous focus with SaveFocus/RestoreFocus (that restore would also fire when the script ends and undo the standard focus), and the View camera-area switch of the block was dropped since it no longer acquires in V. The fine Z autofocus loop always disables Record frame saving (the manageFineZFrames setting is gone); fixed the call, which passed the frame-saving value as #D (dose fractionation, a required argument) instead of #S, so it never turned frame saving off and forced dose fractionation on - now SetDoseFracParams("R", 0, 0) and the Record set is restored with RestoreCameraSet("R")
+#               2026/10/29: removed freeStartTilt and swingBreakAngle (the helper tiltToBreaks is gone, Tilt() tilts with a single move again as in v1.9.3, and the fresh-run and recovery paths are back to the plain startTilt-based sequence). Targets files that set these names now log "variable does not exist" and ignore them. NOTE: freeStartTilt was RESTORED on 2026/11/26 (v1.10.6) after the removal was found to reintroduce off-target drift; only swingBreakAngle stays removed.
+#               2026/10/29: retuned the defaults for this setup (defocus range, settle delays, alignment tolerances, slit criteria, session/hardware flags) and corrected the viewAli comment: viewAli does NOT require previewAli, the initial alignment block runs when either of them is set. README settings table updated to match the script values.
+#               2026/10/29: the log line before the final tilt approach said "Walking to start tilt", but the two fixed moves (startTilt - step, then startTilt) are not a walk - they are the backlash move, which brings the stage to the start tilt from below so its backlash is taken out. Renamed to "Backlash approach to start tilt".
+#               2026/10/29: the tilt scheme is now logged at the start of the data collection (new helpers tiltSchemeOrder/logTiltScheme): the full angle order, the number of images and where each branch ends, computed from the same loop parameters as the acquisition. The per-image lines during the run only show the current angle, so this is where the whole sequence can be checked at a glance. A resumed run logs the position it resumes at instead of a predicted remainder, because its order is rebuilt from the saved run file and the measured tilts.
+#               2026/10/29: realignTo no longer runs the Preview-to-View (Pv2V) alignment unconditionally. It ran whenever the tracking target had a View reference but no Preview reference (i.e. for every view-only targets file), even with previewAli = False, and it OVERWROTE the alignment that had just been made to the saved View reference with a cross-magnification match that is much less reliable (in the logs: 404 nm vs 461 nm, and one case where AlignBetweenMags hit the end of its search range, reported 979 nm and pushed the image shift to 3.76 um). Since the tracking target is the one target that is not re-aligned in the target setup loop (i != 0), that error became the anchor for every following tilt. The branch is now gated on previewAli, so with previewAli = False the tracking target keeps the result of the saved-View alignment, exactly like the data targets. Also removed an unused low_dose_area assignment.
+#               2026/10/29: fixed what switchAli propagates. The correction was computed as ReportImageShift() minus the branch setpoint, but the setpoint comes from the startTilt context while the reading is taken at the switch tilt, so the difference mixed the re-anchor correction with the tilt-induced specimen movement - the latter is already covered per target by calcSSChange in Tilt() and was therefore counted twice (in the logs the X component did not match the sum of the two applied alignments: -67 nm vs +270 nm propagated). The baseline is now read right after the setpoint is applied, in the same context, so dIS contains only what the alignments added. It is also propagated to the branch that is about to be acquired only (both branches were shifted before, including the one already collected), and only when it can be trusted: a re-anchor that missed tgtAlignTol is dropped instead of spread over every target, and with no Preview reference the anchor error is a self-check against the same View that was just used, so its correction is not propagated at all.
+#               2026/10/29: the tracking target is now verified against its saved View reference at the start tilt, right before the acquisition (the data targets already get this in the setup loop, which skips i = 0). Up to two attempts, residual compared with tgtAlignTol, with a warning that spells out that every target inherits the offset if it does not converge. Previously the only check was the unguarded alignment in realignTo, which logged its residual but never acted on it, so a badly centred tracking target went unnoticed into the whole tilt series.
+#               2026/10/15: fixed the switchAli re-anchor taking the View at the start tilt with the image shift left over from the last data target of the previous branch (reanchorTrackingAtSwitch did not set the image shift before the View), which put the View off the tracking area and produced a large, then propagated, alignment error
 #               2026/09/30: realignToItem now selects the realignment method in the recovery path as well (it previously always used SerialEM's RealignToItem there, so False did not mean "no RealignToItem"); setting description updated (RealignToItem moves the stage Z, the script's own realignment only moves X/Y)
 #               2026/09/30: fixed a crash at the first dewar refill / FEG flash: the Python module's ReportMinuteTime takes NO argument (assigning the value to a named persistent variable is a feature of the SerialEM script language, not of the Python wrapper), so the flash and refinement times are now stored with SetPersistentVar (helper storeMinuteTime); all sem.* calls of the scripts were audited against the module's command list afterwards
 #               2026/09/28: FEG safety rules for the ZLP refinement (it is never run during dewar refills and never while/right after a FEG flash: new fegSettleTime setting, flash times tracked in the persistent variable PACEfegTime); the refinement is skipped with a warning when the energy filter slit is retracted (ReportEnergyFilter); checkColdFEG flashes on the interval itself and no longer calls LongOperation('FF', -1), which only stamped SerialEM's flash time without flashing
 #               2026/09/28: added moveGroupZ (move the stage to the Z of the current target group before the fine Z correction, so every group starts at its own eucentric height); reworked the energy filter ZLP refinement: it now runs between target groups (at the end of a run) when slitInterval minutes and/or slitNGroup groups have passed, checks the dose rate of a Preview image at the tracking position (falling back to the Navigator item labeled slitNavLabel) and stops the acquisition if the refinement cannot be done; removed the old per-tilt refinement at a position outside the target pattern
-#               2026/09/17: fixed fresh-run NameError on the freeStartTilt exposures (resumePN/resumePlus/resumeMinus/posResumed are now initialized before the first Tilt call); reverted the fineZ frame-saving toggle; fixed resetIS helper name collision; tilt-section trace logging
+#               2026/09/17: fixed fresh-run NameError on the first exposures (resumePN/resumePlus/resumeMinus/posResumed are now initialized before the first Tilt call); reverted the fineZ frame-saving toggle; fixed resetIS helper name collision; tilt-section trace logging
 #               2026/09/17: added switchAli (re-anchor tracking target at the first branch switch with View and Preview references), tgtAlignTol (retry + skip for failed target centering at startTilt) and maxAlignError (abort data target branch / warn for tracking target when accumulated alignment error exceeds the limit at any tilt)
-#               2026/09/16: added freeStartTilt (first three exposures startTilt, startTilt - step, startTilt + step before the grouped scheme) and swingBreakAngle (large tilt swings split into intermediate moves)
 #               2026/09/16: replaced sem.Eucentricity(1) with fine eucentric Z refinement like Z_byV fineMag=1 (Record-area autofocus defocus); added IS reset loop after target realign
 #               2026/08/27: v1.9.3 release
 #               2026/05/13: added check for pixel sizes befor calling AlignBetweenMAgs
@@ -35,21 +56,21 @@ maxTilt         = 60        # maximum absolute tilt angle [degrees]
 step            = 3         # tilt step [degrees]
 groupSize       = 2         # group size for grouped dose-symmetric scheme (number of contiguously acquired images on one side of the tilt series)
 freeStartTilt   = True      # take the first three exposures as startTilt, startTilt - step and startTilt + step before starting the grouped scheme, so the first branch switch happens at the smallest angles (2 * step) when both early branches still align to the startTilt reference (reduces the large off-target usually observed at the first branch switch)
-minDefocus      = -5        # minimum defocus [microns] of target range (low defocus)
+minDefocus      = -3        # minimum defocus [microns] of target range (low defocus)
 maxDefocus      = -5        # maximum defocus [microns] of target range (high defocus)
 stepDefocus     = 0.5       # step [microns] between target defoci (between TS)
 
 focusSlope      = 0.0       # [DEPRECATED] empirical linear focus correction [microns per degree] (obtained by linear regression of CTF fitted defoci over tilt series; microscope stage dependent)
 delayIS         = 0.3       # delay [s] between applying image shift and Record
-delayTilt       = 0.3       # delay [s] after stage tilt
+delayTilt       = 0.5         # delay [s] after stage tilt
 zeroExpTime     = 0         # set to exposure time [s] used for start tilt image, if 0: use same exposure time for all tilt images
-zeroDefocus	    = 0 		# set to defocus [microns] used for start tilt image, if 0: use same defocus for all tilt images
+zeroDefocus     = 0         # set to defocus [microns] used for start tilt image, if 0: use same defocus for all tilt images
 
 # Track settings
 trackExpTime    = 0         # set to exposure time [s] used for tracking tilt series, if 0: use same exposure time for all tilt series
 trackDefocus    = 0         # set to defocus [microns] used for tracking tilt series, if 0: use same defocus range for all tilt series
 trackMag        = 0         # set to nominal magnification for tracking tilt series (make sure detector is still covered under the same beam conditions), if 0: use same mag for all tilt series
-trackTwice      = True     # track in 2 steps, useful when large tracking shifts cause inaccuracies in alignment and hence, in residual errors for all targets, but causes double exposure of tracking area
+trackTwice      = True      # track in 2 steps, useful when large tracking shifts cause inaccuracies in alignment and hence, in residual errors for all targets, but causes double exposure of tracking area
 trackUseTrial   = False     # Use Trial Low Dose Area for the tracking tilt series (not recommended unless you need to change the illuminated area)
 
 # Geometry settings
@@ -58,18 +79,13 @@ rotation        = 0         # rotation [degrees] of lamella vs tilt axis in deg 
 measureGeo      = False     # estimates pretilt and rotation values of sample by measuring defocus on geo points saved in target setup or automatically determined points within tgt pattern
 
 # Eucentricity settings
-# Recommended workflow: add targets on a map that was taken at an already corrected eucentric Z
-# (corrected by SerialEM's eucentricity function or by the beam-tilt compensation method, e.g. the
-# Z_byV script). Do the rough eucentricity correction *before* taking the map (e.g. a lamella
-# montage), then add the targets on that map. Before each tilt series acquisition, this script
-# performs a fine eucentricity correction at the tracking target (autofocus defocus measurement in
-# the Record low-dose area with beam tilt compensation), which is quick, accurate and keeps the
-# targets centred on the positions you defined. A better eucentricity correction also reduces the
-# target-off drift that otherwise builds up at high tilt angles.
-fineZ           = True      # perform the fine residual Z correction at the tracking target before acquisition (defocus measurement in the Record low-dose area plus stage Z movement, like Z_byV fineMag=1); if False, NO Z correction is performed by this script at all (the coarse sem.Eucentricity() routine is permanently removed, the lamella eucentric height must be established before the map, e.g. with the z_by_v script)
-fineZTol        = 0.5       # convergence tolerance [um] of the residual Z correction at the tracking target (fine eucentric Z like Z_byV with fineMag=1; corrects a residual target-local Z offset, it does NOT re-establish the lamella eucentric height)
-eucentricTargetDefocus = 0  # target defocus [um] for the fine eucentric Z refinement (0 = eucentric focus)
-moveGroupZ      = True      # move the stage to the Z stored in this group's tracking Navigator item before the fine Z correction, so that every target group starts at its own eucentric height (the stage can still be at the Z of the previous group when the Navigator skips the stage move between items, e.g. with 'Skip stage move to item if possible' in Acquire at Items, or when its move does not include Z)
+# Set the lamella eucentric height before taking the map the targets are added on.
+# Before each tilt group, the script will refine the eucentric height at the tracking target (Record-area autofocus)
+# and apply the residual Z offset to all targets in the group.
+fineZ           = True      # fine residual Z correction at the tracking target; False = none, set the height beforehand
+fineZTol        = 1         # convergence tolerance [um] of the fine Z correction
+eucentricTargetDefocus = 0  # target defocus [um] of the fine Z correction (0 = eucentric focus)
+moveGroupZ      = True      # move to the group's tracking Navigator item Z first (also with fineZ = False)
 
 # Holey support settings
 tgtPattern      = False     # use same tgt pattern on different stage positions (useful for collection on holey support film)
@@ -79,48 +95,48 @@ refineGeo       = False     # uses on-the-fly CtfFind results of first image to 
 
 # Session settings
 beamTiltComp    = True      # use beam tilt compensation (uses coma vs image shift calibrations)
-addAF           = True     # does autofocus at the start of every tilt group, increases exposure on tracking TS drastically
+addAF           = True      # does autofocus at the start of every tilt group, increases exposure on tracking TS drastically
 previewAli      = True      # adds initial dose, but makes sure start tilt image is on target (uses view image and aligns to buffer P if alignToP == True)
-viewAli         = True     # adds an alignment step with a View image if it was saved during the target selection (only if previewAli is activated)
-switchAli       = True      # re-anchor the tracking target at the first branch switch (when all tilt angles are still small): tilt back to startTilt, align a View image to the View reference saved during target selection, then tilt to the switch tilt and align again to both the View and the target (Preview) reference, checking the residuals against tgtAlignTol and keeping the better matching alignment; this corrects the image shift drift accumulated on the first branch; adds one View and one Preview image on the tracking area
+viewAli         = True      # align to the View reference saved during target selection (works on its own, previewAli is not required)
+switchAli       = True      # re-anchor the tracking target on the first image of BOTH branches (View + Preview at the switch tilt, plus a View at startTilt at the first branch switch); adds 2-3 images
+trackInView     = False      # acquire the tracking target (target 1) in the View low dose area instead of Record, for its larger field of view; its autofocus still runs in Record at the same position (separate exposure)
+viewPasses      = 2         # View alignment passes at every switchAli anchor; each pass after the first takes a new View image from the corrected position, so the second look sees what the first left over
 
 # Output settings
 sortByTilt      = True      # sorts tilt series by tilt angle after acquisition is completed (takes additional time), requires mrcfile module
 binFinalStack   = 1         # bin factor for final saved stack after acquisition (unbinned stack will be deleted to save storage space)
 delFinalStack   = False     # delete final tilt series stacks (only keeps frames for reconstruction to save storage space) 
-doCtfFind       = True     # set to False to skip CTFfind estimation (only necessary if it causes crashes => if it does crash, SerialEM will output some troubleshoot data that you should send to David!) 
+doCtfFind       = True      # set to False to skip CTFfind estimation (only necessary if it causes crashes => if it does crash, SerialEM will output some troubleshoot data that you should send to David!) 
 doCtfPlotter    = True      # runs ctfplotter instead of CTFfind, needs standalone version of 3dmod on PATH
 extendedMdoc    = True      # saves additional info to .mdoc file
 
 # Hardware settings
-slowTilt        = True     # do backlash step for all tilt angles, on bad stages large tilt steps are less accurate
-swingBreakAngle = 0        # maximum stage tilt movement [degrees] in one swing between exposures; larger swings are split into intermediate moves (no images taken in between) to reduce off-target caused by large tilt moves, 0 disables splitting
+slowTilt        = True      # do backlash step for all tilt angles, on bad stages large tilt steps are less accurate
 taOffsetPos     = 0         # additional tilt axis offset values [microns] applied to calculations for positive and...
 taOffsetNeg     = 0         # ...negative branch of the tilt series (possibly useful for side-entry holder systems)
 checkDewar      = True      # check if dewars are refilling before every acquisition
-cryoARM         = True     # if you use a JEOL cryoARM TEM, this will keep the dewar refilling in sync
-coldFEG         = True     # if you use a cold FEG, this will flash the gun whenever the dewars are being refilled
-flashInterval   = -1        # time in hours between cold FEG flashes, 0 or -1: flash only during dewar refill (the interval is ignored on Krios, which uses the FlashingAdvised function instead)
-fegSettleTime   = 5         # time [minutes] to wait after a FEG flash before the energy filter ZLP is refined (safety rule: the refinement must not run while the FEG is flashing or has just flashed, because the emission is unstable after a flash); the time of the last flash is kept in the persistent variable PACEfegTime; 0 = do not wait (flashes triggered by the script are blocking operations, so the refinement can never run during the flash itself)
-slitInterval    = 0         # time [minutes] since the last energy filter ZLP refinement after which the slit is re-centered at the end of a target group (0 = no time criterion); the refinement is done between groups, i.e. after the tilt series of a group is completed and before the next group is started
-slitNGroup      = 1         # number of completed target groups after which the slit is re-centered at the end of a group (0 = no group criterion); at least one of slitInterval and slitNGroup must be set to enable the refinement
-slitMinCounts   = 5         # minimum dose rate [unbinned counts/s] of the Preview image used to check the signal before the ZLP refinement: the ZLP should be centered where the beam passes through as little material as possible (an empty/broken area or the thinnest ice), which also gives the highest count rate, so the dose rate is used to find such a position; if the value at the target group is below it, the script moves to the Navigator item labeled slitNavLabel and checks there, and if the dose is insufficient there as well the acquisition is stopped (0 = do not check the dose, refine at the current position)
-slitNavLabel   = "ZLP"      # label (or note) of the Navigator item that marks a position with as little material in the beam as possible (an empty/broken area or the thinnest ice) for the ZLP refinement, used when the target group itself is too thick
+cryoARM         = True      # if you use a JEOL cryoARM TEM, this will keep the dewar refilling in sync
+coldFEG         = True      # if you use a cold FEG, this will flash the gun whenever the dewars are being refilled
+flashInterval   = 1         # hours between cold FEG flashes; 0 or -1: flash only during dewar refill (ignored on Krios, which uses FlashingAdvised)
+fegSettleTime   = 3         # time [min] to wait after a FEG flash before refining the ZLP (emission is unstable right after it; 0 = no wait)
+slitInterval    = 0         # minutes since the last ZLP refinement after which the slit is re-centered at the end of a target group (0 = no time criterion)
+slitNGroup      = 1         # completed groups after which the slit is re-centered at the end of a group (0 = off); either this or slitInterval enables it
+slitMinCounts   = 5         # min dose rate [unbinned counts/s] of a Preview image to refine the ZLP there; below it, try slitNavLabel, then stop (0 = no check)
+slitNavLabel    = "ZLP"     # label (or note) of the Navigator item marking an empty/thin-ice position for the ZLP refinement, used when the target group is too thick
 
 # Advanced settings
 fitLimit        = 30        # refineGeo: minimum resolution [Angstroms] needed for CTF fit to be considered for refineGeo
 parabolTh       = 9         # refineGeo: minimum number of passable CtfFind values to fit paraboloid instead of plane 
-imageShiftLimit = 20        # maximum image shift [microns] SerialEM is allowed to apply (this is a SerialEM property entry, default is 15 microns)
+imageShiftLimit = 15        # maximum image shift [microns] SerialEM is allowed to apply (this is a SerialEM property entry, default is 15 microns)
 dataPoints      = 4         # number of recent specimen shift data points used for estimation of eucentric offset (default: 4)
 alignLimit      = 0.5       # maximum shift [microns] allowed for record tracking between tilts, should reduce loss of target in case of low contrast (not applied for tracking TS); also the threshold to take a second tracking image when using trackTwice
-resetIS_AlignTo_Limit  = 3    # maximum residual image shift [microns] allowed at the tracking target after the initial realignment; if exceeded, the image shift is reset (stage move via ResetImageShift) and the target realigned with View until the IS is below this limit, so that the IS of the other targets in the group stays within imageShiftLimit
-tgtAlignTol     = 200       # maximum residual alignment error [nm] allowed when centering a target at startTilt during target setup; if exceeded, the alignment is retried once and if it still fails the target is marked for skipping (for the tracking target only a warning is issued)
-maxAlignError   = 1000       # maximum accumulated alignment error [nm] allowed for a target during the tilt series, relative to its startTilt reference; if exceeded for a data target, its branch is aborted to avoid collecting off-target data at high tilts, for the tracking target a warning is issued (large tracking corrections can also indicate that the image shift limit will be reached)
+resetIS_AlignTo_Limit = 3   # max residual image shift [um] at the tracking target after realignment; if exceeded, reset the IS (stage move) and realign until below it
+tgtAlignTries   = 5         # alignment attempts per target at startTilt; each one refines the previous result, and only falling below tgtAlignTol stops it early
+tgtAlignTol     = 500       # max target centering error [nm] at startTilt during setup; met, it stops early, missed, it costs another attempt up to tgtAlignTries and only then skips the target (tracking target: warning only)
+maxAlignError   = 500       # max accumulated alignment error [nm] during the tilt series; a data target's branch is aborted above it, the tracking target only warns
 minCounts       = 0         # minimum mean counts per second of record image (if set > 0, tilt series branch will be aborted if mean counts are not sufficient)
-ignoreNegStart  = False      # ignore first shift on 2nd branch, which is usually very large on bad stages
-realignToItem   = False     # Use SerialEM's RealignToItem routine instead of the script's own realignment (move to the target's stage position and align to the saved View/Preview references) for the realignment of the tracking target: applies both at the start of a fresh run and to the realign offered when resuming a run. NOTE: RealignToItem also moves the stage Z to the item's Z, while the script's own realignment only moves X/Y (so Z stays with fineZ/moveGroupZ). (was default in PACEtomo <=v1.9.1)
-refFromPreview  = False     # Makes temporary reference from Preview image collected during previewAli for use with first Record image
-noZeroRecAli    = False     # Skip alignment of first tilt image to reference 
+ignoreNegStart  = False     # ignore first shift on 2nd branch, which is usually very large on bad stages
+realignToItem   = False     # use SerialEM's RealignToItem instead of the script's own realignment (fresh run and resume); it also moves Z, the script's own only X/Y
 autoStartTilt   = False     # Uses measured pretilt to set compensating startTilt      
 tiltTargets     = 0         # Stage tilt at which targets were selected (if not 0, it will be automatically used as startTilt!)
 
@@ -137,7 +153,7 @@ breakpoints     = False     # Waits at every debug output for user to press B ke
 
 ########## END SETTINGS ########## 
 
-versionPACE = "1.9.3"
+versionPACE = "1.10.5"
 
 import serialem as sem
 import os
@@ -165,8 +181,43 @@ if not versionCheck and sem.IsVariableDefined("warningVersion") == 0:
 
 # Runtime state (not settings, not written to the settings dump)
 prevPn         = None       # tilt series branch (1 = plus, 2 = minus) of the previous tilt image
-prevTilt       = None       # tilt angle of the previous tilt image
-switchAliDone  = False      # the first branch switch re-anchoring was already performed
+anchoredPns    = set()      # branches (1 = plus, 2 = minus) whose first image was already re-anchored to the saved references
+logFileOpen    = False      # a log file is defined for this run, so SaveLog() saves without asking for a name
+
+########### DESIGN CONTRACTS ###########
+# Two rules that this script has violated before, each time with a quiet failure that looked like a physics
+# problem. Read these before changing the alignment or the propagation code.
+
+# 1. A correction that repairs a SHARED offset is propagated to everything that shares it, unconditionally.
+#    Every image shift in this script is chained to the tracking target (target 1): the other targets are
+#    placed relative to it at setup (ISX0 + their own SSX/SSY), and Tilt() adds the tracking target's measured
+#    shifts to all of them at every tilt. So when a re-anchor corrects the tracking target, that correction
+#    belongs to the whole group.
+#    Withholding it does NOT leave the targets better placed - it leaves target 1 on its reference and every
+#    other target off by exactly the withheld amount, i.e. at a DIFFERENT position. A poor but consistent
+#    alignment is better: all targets equally off keeps the geometry, a split between target 1 and the rest
+#    does not.
+#    A suspicious correction is REPORTED, never dropped: log what it was and say which references to check.
+#    The only legitimate restriction is the branch (pn), because each branch is anchored separately at
+#    +step / -step and each anchor measures its own setpoint; shifting the other branch would overwrite a
+#    value it measured independently. (Propagating to both branches happened to be harmless while there was a
+#    SINGLE anchor and double-counts once there are two.)
+#    This was violated by gating the switchAli propagation on the tracking target having a Preview reference
+#    and on the match being within tgtAlignTol. Both gates look reasonable and together they made switchAli a
+#    silent NO-OP in the default configuration (targetsFromMontage with onlyView writes only viewfile
+#    entries): target 1 was re-centred and the rest were not.
+
+# 2. alignTo() is a SAME-MAGNIFICATION command. Never route it to AlignBetweenMags.
+#    Every call site compares images of the same low dose area - a View reference against a fresh View, a
+#    Preview reference against a fresh Preview, or the hole reference in buffer P against a View binned and
+#    cropped to match it. The two alignments that really cross magnifications (Preview to View) call
+#    AlignBetweenMags directly in realignTo() and in the target setup loop.
+#    SerialEM rejects AlignBetweenMags for same-mag/same-camera images ("the reference image must have a
+#    larger field of view than the other in both dimensions"), so a pixel-size difference between two
+#    same-mag images is NOT a magnification difference - it means the pixel size was reported wrongly for one
+#    of them, which is exactly what the virtual references from PACEtomo_targetsFromMontage do. A
+#    pixel-size-based routing therefore produced two script errors per aligned image and then fell back to the
+#    AlignTo it should have called. (Upstream v1.9.3 had such a routing; removed.)
 
 ########### FUNCTIONS ###########
 
@@ -197,6 +248,7 @@ def storeMinuteTime(name):                                                      
 
 def reportFEGFlash():                                                                           # record the time of a FEG flash (persistent, so it is also known in the following runs)
     storeMinuteTime("PACEfegTime")
+
 
 def fegFlashDue():                                                                              # is a FEG flash due (flashInterval in hours; 0 or less: flash only during dewar refills)
     if flashInterval <= 0:
@@ -242,9 +294,29 @@ def reportSlitState():                                                          
         return None, None, None
 
 def checkColdFEG():
-    """Flash the FEG when it is due (flashInterval in hours; 0 or less: flash only during dewar refills)
-    or when it is advised on a Krios. The time of every flash is recorded in the persistent variable
-    PACEfegTime, which is used to keep the ZLP refinement away from flashes (see waitForFEGSettle)."""
+    """Flash the cold FEG at a target group boundary - never between the tilt series of one group.
+
+    A flash is a blocking operation that changes the emission, so all tilt series of a target group should be
+    taken under the same gun conditions. The call site is therefore the start of each run of the script, which
+    is exactly one target group (one Acquire at Items pass), and never inside a tilt series.
+
+    The interval ALONE decides, on every scope and in every run - there is no "unconditional" run type. One
+    run of the script is one target group, and a run can be repeated for reasons that have nothing to do with
+    time: a STOP and a new Acquire at Items after a setting was wrong, a re-collection of one group, a crash.
+    Flashing each of those would wear the tip for no benefit, since only minutes have passed. So the rule is
+    simply "has flashInterval passed since the last flash", and a restart minutes later does nothing.
+    The one exception is the very first flash ever, when no time has been recorded yet: that one is done,
+    because the emission's age is genuinely unknown then. After it PACEfegTime exists and the interval rules.
+
+    Triggers:
+      - Thermo/FEI (Krios): SerialEM's own FlashingAdvised decides. flashInterval is not used on those scopes -
+        the gun knows better than a timer when it needs a flash, and a flash that is not advisable cannot be
+        forced anyway (a high-temperature flash fails unless it is advisable).
+      - JEOL (cryoARM): flashInterval hours since the last flash (persistent PACEfegTime). A value of 0 or below
+        disables the interval; the gun is then only flashed when the dewars refill, which checkFilling() does
+        whenever a refill starts.
+
+    Returns True if a flash was done."""
     if not cryoARM:                                                                             # Routine for Krios CFEG with Advanced scripting >4
         flashLow = 0
         flashHigh = sem.IsFEGFlashingAdvised(1)
@@ -252,13 +324,24 @@ def checkColdFEG():
             sem.NextFEGFlashHighTemp(1)
         else:
             flashLow = sem.IsFEGFlashingAdvised(0)
-        if flashLow == 1 or flashHigh ==1:
+        if flashLow == 1 or flashHigh == 1:
+            log("NOTE: Flashing the cold FEG (advised by SerialEM).")
             sem.LongOperation("FF", "0")
             reportFEGFlash()
+            return True
+        log("NOTE: The gun is not flashed at the start of this group: SerialEM does not advise a flash. (There is no interval on a Krios.)")
+        return False
+    if int(sem.IsVariableDefined("PACEfegTime")) == 0:
+        log("NOTE: Flashing the cold FEG: no previous flash is on record, so the age of the emission is unknown. From now on flashInterval decides.")
     elif fegFlashDue():
-        log(f"NOTE: Flashing the cold FEG (interval: {flashInterval} h).")
-        sem.LongOperation("FF", "0")
-        reportFEGFlash()
+        log(f"NOTE: Flashing the cold FEG ({flashInterval} h since the last flash).")
+    else:
+        since = (float(sem.ReportMinuteTime()) - float(sem.GetVariable("PACEfegTime"))) / 60
+        log(f"DEBUG: No FEG flash: {round(since, 2)} h since the last one, flashInterval is {flashInterval} h.")
+        return False
+    sem.LongOperation("FF", "0")
+    reportFEGFlash()
+    return True
 
 def abortSlitZLP(message):                                                                      # stop the acquisition if the ZLP refinement cannot be done
     log("ERROR: " + message)
@@ -267,7 +350,7 @@ def abortSlitZLP(message):                                                      
         log("NOTE: Stopping the Navigator acquisition so that no data is collected with a mis-aligned energy filter.")
         sem.EndAcquireAtItems(1)
     sem.OKBox(message + "\n\nThe acquisition was stopped. Please check the energy filter, the beam and the ZLP position in the Navigator before restarting!")
-    sem.SaveLog()
+    saveLog()
     sem.Exit()
 
 def runZLPRefinement():                                                                         # run RefineZLP, abort if it fails
@@ -296,27 +379,18 @@ def measureSlitDose(where):                                                     
     return counts
 
 def checkSlitZLP():
-    """Refine the energy filter zero-loss peak between target groups.
+    """Refine the energy filter ZLP at the end of a target group, before the next group starts.
 
-    One of the two criteria must be set: slitInterval (minutes since the last refinement) and/or
-    slitNGroup (number of completed groups since the last refinement). When a criterion is met, the
-    refinement is done at the end of the current group, before the next group is started: the stage
-    is tilted back to the start tilt and the dose rate of a Preview image is measured at the tracking
-    position of the group. The ZLP should be centered where the beam passes through as little
-    material as possible (an empty/broken area or the thinnest ice), which also gives the highest
-    count rate; if the dose rate is below slitMinCounts, the stage is moved to the Navigator item
-    labeled slitNavLabel and the measurement is repeated there. If the dose is insufficient there as
-    well, or the refinement fails, the Navigator acquisition is stopped, so that no data is acquired
-    with a mis-aligned energy filter. The time and the group count of the last refinement are kept in
-    persistent variables, so the criteria also work across the separate runs of a group series.
+    Runs when slitInterval (minutes) and/or slitNGroup (groups) have passed since the last
+    refinement; both counters are persistent, so they work across the runs of a group series. The
+    stage is tilted to startTilt and the dose rate of a Preview image is checked at the tracking
+    position: the ZLP is best centered where the beam passes through little material, which also
+    gives the highest count rate. Below slitMinCounts the stage moves to the item labeled
+    slitNavLabel; if the dose is insufficient there as well, or RefineZLP fails, the Navigator
+    acquisition is stopped rather than collecting data with a mis-aligned filter.
 
-    Safety rules: the refinement is never run while the dewars are refilling (the refill is waited
-    out, since the tanks have to be filled before the next group is acquired anyway) and never while
-    the FEG is flashing or has just flashed (flashes are blocking operations, so the refinement
-    cannot run during the flash itself; a wait of fegSettleTime minutes after the last flash, which
-    is recorded in the persistent variable PACEfegTime, keeps it away from the unstable emission
-    right after a flash). The slit state is checked with ReportEnergyFilter first: with a retracted
-    slit the refinement is skipped with a warning, since there is nothing to center."""
+    Safety: never during a dewar refill (waited out) or while/right after a FEG flash
+    (fegSettleTime after PACEfegTime). A retracted slit skips the refinement with a warning."""
 
     if slitInterval <= 0 and slitNGroup <= 0:
         return
@@ -713,25 +787,10 @@ def checkFrames(ts_name):
     return False
 
 def alignTo(buffer, debug=False):
-    # Use AlignBetweenMags only when the buffers are from different magnifications (>10% difference in pixel size).
-    # Fall back to AlignTo.
-    pxA = sem.ImageProperties("A")[4]
-    pxRef = sem.ImageProperties(buffer)[4]
-    betweenMags = pxA > 0 and pxRef > 0 and abs(pxA - pxRef) / max(pxA, pxRef) > 0.1
-
-    def _runAlign(plainArgs):
-        if betweenMags:
-            try:
-                sem.NoMessageBoxOnError(1)
-                sem.AlignBetweenMags(buffer, -1, -1, -1)
-                return
-            except sem.SEMerror as e:
-                log(f"WARNING: AlignBetweenMags failed ({e}). Falling back to AlignTo.")
-            finally:
-                sem.NoMessageBoxOnError(0)
-        sem.AlignTo(buffer, *plainArgs)
-
-    _runAlign([0, 0, 0, int(debug)])
+    # Plain same-magnification correlation - see DESIGN CONTRACT 2 at the top of this file. Do not route this to
+    # AlignBetweenMags: every call site compares images of the SAME low dose area, and SerialEM rejects that
+    # command for same-mag/same-camera images.
+    sem.AlignTo(buffer, 0, 0, 0, int(debug))
     if debug:
         try:
             sem.AddBufToStackWindow("A", 0, 0, 0, 0, "CC") #M #S [#B] [#O] [title]
@@ -739,7 +798,37 @@ def alignTo(buffer, debug=False):
             # Show CC briefly, then switch back to aligned buffer for buffer shift
             sem.Delay(1, "s")
         sem.Copy("B", "A")
-        _runAlign([])
+        sem.AlignTo(buffer)
+
+def alignViewTwice(reference, label, tol=None, tries=None):
+    """Align a fresh View image to the saved reference `reference` and refine it with more View images.
+
+    The first AlignTo moves the image shift, so the image it measured is now stale: whatever error is left is
+    only visible in a NEW image taken from the corrected position. Each extra pass therefore takes a new View
+    image and aligns it again. Returns the residual [nm] of the last pass and logs every pass.
+
+    This is the "twice" the tracking target gets at a branch switch: the first pass gets the target into the
+    field, the second measures what the first left over. Re-aligning the SAME image a second time would impose
+    the same correction again and double it, which is why the extra pass is a new exposure, not a new AlignTo.
+    """
+    # Looked up at call time, not bound as defaults: the targets file can override these through parseTargets.
+    if tol is None:
+        tol = tgtAlignTol
+    if tries is None:
+        tries = viewPasses
+    err = np.inf
+    for viewPass in range(max(1, int(tries))):
+        sem.ReadOtherFile(0, "O", reference)                                                    # re-read it every pass: the alignment below does not modify O, but this keeps the reference independent of buffer state
+        sem.V()
+        alignTo("O", debug)
+        ASX, ASY = sem.ReportAlignShift()[4:6]
+        err = float(np.hypot(ASX, ASY))
+        log(f"Switch alignment ({label}, pass {viewPass + 1} of {max(1, int(tries))}) error in X | Y: {round(ASX, 0)} nm | {round(ASY, 0)} nm")
+        if err <= tol:
+            break
+        if viewPass + 1 < max(1, int(tries)):
+            log(f"NOTE: {label} is {round(err)} nm from the reference, above the {tol} nm tolerance. Taking another View image from the corrected position and aligning again.")
+    return err
 
 def realignTo(nav_id=None, target=None):
     if target is not None and not realignToItem:
@@ -748,18 +837,20 @@ def realignTo(nav_id=None, target=None):
         sem.MoveStageTo(float(target["stageX"]) + tilt_axis_offset[0], float(target["stageY"]) + tilt_axis_offset[1])
         if "viewfile" in target.keys():
             sem.ReadOtherFile(0, "O", target["viewfile"]) # reads view file for first AlignTo instead
-            low_dose_area = sem.ImageProperties("O")[5]
             sem.V()
             alignTo("O", debug)
             ASX, ASY = sem.ReportAlignShift()[4:6]
             log(f"Alignment (View) error in X | Y: {round(ASX, 0)} nm | {round(ASY, 0)} nm")    
-        if "tgtfile" in target.keys():                
+        # A View tracking series is aligned to its own View reference only: running the Preview (Record mag)
+        # reference against it would be a cross-magnification match against an image of a different area, which
+        # is exactly the unreliable step this mode exists to avoid. The View alignment above is the anchor.
+        if "tgtfile" in target.keys() and not (trackInView and target.get("LDArea") == "V"):
             sem.ReadOtherFile(0, "O", target["tgtfile"]) # reads tgt file for first AlignTo instead
             sem.L()
             alignTo("O", debug)
-            AISX, AISY, ASX, ASY = sem.ReportAlignShift()[2:6]
+            _, _, ASX, ASY = sem.ReportAlignShift()[2:6]
             log(f"Alignment (Prev) error in X | Y: {round(ASX, 0)} nm | {round(ASY, 0)} nm")
-        elif "viewfile" in target.keys():
+        elif "viewfile" in target.keys() and previewAli and not (trackInView and target.get("LDArea") == "V"):
             # Use align between mags to align preview image to view image
             # If View image was already aligned, take new centered View image at startTilt and use as reference instead
             sem.V()
@@ -778,28 +869,32 @@ def realignTo(nav_id=None, target=None):
                 sem.AlignTo("O")
             finally:
                 sem.NoMessageBoxOnError(0)
-            AISX, AISY, ASX, ASY = sem.ReportAlignShift()[2:6]
+            _, _, ASX, ASY = sem.ReportAlignShift()[2:6]
             if defocus_offset != 0:
                 sem.ChangeFocus(-defocus_offset) # Reset focus
             log(f"Alignment (Pv2V) error in X | Y: {round(ASX, 0)} nm | {round(ASY, 0)} nm")
         else:
-            log(f"WARNING: No target file or view file found for realignment!")
+            if "viewfile" not in target.keys():
+                log(f"WARNING: No target file or view file found for realignment!")
+            elif not previewAli:
+                log("NOTE: Preview alignment is off (previewAli = False), so the tracking target is left aligned to its saved View reference only.")
     elif nav_id is not None:
         sem.RealignToOtherItem(nav_id, 1)
     else:
         log(f"WARNING: No target provided for realignment!")
 
 def resetISAlignToLimit(target):
-    """Reduce the residual image shift at the tracking target to below resetIS_AlignTo_Limit so the
-    image shifts of the other targets in the group stay within imageShiftLimit. Called once per
-    exposure group (tracking position), after realignment. ResetImageShift moves the stage to
-    compensate the IS; the target is then realigned with View and the IS re-checked, repeating
-    until it is below the limit. If the limit cannot be reached within the maximum number of
-    attempts, the IS needed for alignment is kept and the acquisition continues anyway, so that
-    at least targets close to the tracking position can be collected at the defined positions.
-    (Named with no underscores around to not shadow the resetIS_AlignTo_Limit setting.)"""
+    """Reduce the residual image shift at the tracking target to below resetIS_AlignTo_Limit, so the
+    IS of the other targets in the group stays within imageShiftLimit. ResetImageShift moves the
+    stage, then the target is realigned with View and the IS re-checked. If the limit cannot be
+    reached, the IS needed for alignment is kept and the acquisition continues.
+    (Named without underscores to not shadow the resetIS_AlignTo_Limit setting.)"""
 
-    sem.GoToLowDoseArea("R")
+    # ReportImageShift is adjusted for the low dose area shift, so the limit has to be checked in the area the
+    # tracking target is actually acquired in - otherwise the number compared against resetIS_AlignTo_Limit is
+    # offset by the difference between the two areas' shifts.
+    trackLDArea = targets[0].get("LDArea", "R") if trackInView else "R"
+    sem.GoToLowDoseArea(trackLDArea)
     for isIter in range(10):
         ISX, ISY, *_ = sem.ReportImageShift()
         if abs(ISX) < resetIS_AlignTo_Limit and abs(ISY) < resetIS_AlignTo_Limit:
@@ -815,63 +910,70 @@ def resetISAlignToLimit(target):
         else:
             log("WARNING: No view file for tracking target. Cannot realign after ResetImageShift!")
             break
-        sem.GoToLowDoseArea("R")
+        sem.GoToLowDoseArea(trackLDArea)
     else:
         log(f"WARNING: Image shift still exceeds the limit ({resetIS_AlignTo_Limit} um) after {isIter + 1} attempts. Keeping the IS needed for alignment and continuing with the acquisition.")
 
-def tiltToBreaks(tilt):
-    """Move the stage to `tilt`, splitting large swings into moves of at most swingBreakAngle degrees
-    (no images are taken in between). Reduces off-target caused by large single tilt moves, e.g. on
-    stages where the positional error scales with the move size."""
-    if swingBreakAngle <= 0 or abs(tilt - float(sem.ReportTiltAngle())) <= swingBreakAngle:
-        sem.TiltTo(tilt)
-        return
-    cur = float(sem.ReportTiltAngle())
-    log(f"NOTE: Splitting the tilt swing {round(cur, 1)} -> {round(tilt, 1)} deg into moves of at most {swingBreakAngle} deg.")
-    while abs(tilt - cur) > swingBreakAngle:
-        cur += np.sign(tilt - cur) * swingBreakAngle
-        log(f"NOTE: Swing segment: tilting to {round(cur, 1)} deg.")
-        sem.TiltTo(cur)
-    sem.TiltTo(tilt)
+def disable_frame_saving(area="R"):
+    """Turn off frame saving for a low dose area while autofocus runs in it, so the focus images leave no frame
+    files behind. Autofocus images exist only to measure the defocus; saving them just fills the frame folder and
+    costs write time per exposure.
 
-def reanchorTrackingAtSwitch(switchTilt, pn):
-    """Re-anchor the tracking target at the first branch switch, when all tilt angles are still small:
-    tilt back to the startTilt and align a View image to the View reference saved when the target was
-    added, then tilt to the switch tilt. At the switch tilt the Preview (target) reference is aligned
-    as the FIXED anchor, while the View reference serves as an independent quality check: both residuals
-    are reported and compared against tgtAlignTol, and a disagreement between the two references is
-    flagged instead of silently choosing one. The resulting image shift is stored in the tracking
-    target's setpoint so that the re-anchoring is applied to the switch image and all following images
-    of this branch."""
+    SetDoseFracParams takes #D (dose fractionation) before #S (frame saving), and #D cannot be read back, so
+    dose fractionation is switched off as well - the autofocus images are not saved either way. Restore the set
+    with RestoreCameraSet(area) afterwards. Returns True if the change was applied, so callers can decide whether
+    a restore is needed."""
+    try:
+        sem.SetDoseFracParams(area, 0, 0)
+        return True
+    except Exception as e:
+        log(f"WARNING: Could not disable frame saving for the {area} area during autofocus ({e}). Frames may be saved for the autofocus images.")
+        return False
+
+# Kept for the fine Z call site and any targets file that refers to the old name.
+disable_record_frame_saving = disable_frame_saving
+
+def reanchorTracking(switchTilt, pn, verifyAtStart=True):
+    """Re-anchor the tracking target to the references saved when the target was added, on the first image of
+    each tilt series branch, while the tilt is still one step away from the start tilt.
+
+    With verifyAtStart the anchor is re-established at the startTilt first (tilt back, align a View image to the
+    View reference) before the tilt goes to the switch tilt - that is the first branch switch, where the stage
+    arrives from the far end of the other branch and the startTilt reference is worth re-establishing after the
+    large swing. Without it, the setpoint of this branch was just established (the plus branch's first image
+    follows the start tilt image directly), so only the alignment at the switch tilt is needed.
+
+    At the switch tilt the Preview (target) reference is aligned as the FIXED anchor, while the View reference
+    serves as an independent quality check: both residuals are reported and compared against tgtAlignTol, and a
+    disagreement between the two references is flagged instead of silently choosing one. The resulting image
+    shift is stored in the tracking target's setpoint so that the re-anchoring is applied to this image and all
+    following images of the branch."""
     target = targets[0]
     if "viewfile" not in target.keys() and "tgtfile" not in target.keys():
-        log("WARNING: switchAli: no View or target reference saved for the tracking target, cannot re-anchor at the first branch switch!")
+        log(f"WARNING: switchAli: no View or target reference saved for the tracking target, cannot re-anchor at {switchTilt} deg!")
         return
-    log("Re-anchoring tracking target at the first branch switch...", style=1)
-    sem.TiltTo(startTilt)                                                                       # small move back to the start tilt
-    sem.SetImageShift(position[0][pn]["ISXset"], position[0][pn]["ISYset"])                     # the image shift is still at the last data target of the previous branch; start from the tracking setpoint of this branch (its startTilt value), otherwise the View is taken off the tracking area and the alignment is unreliable
-    if "viewfile" in target.keys():
-        sem.ReadOtherFile(0, "O", target["viewfile"])                                           # reads view file for first AlignTo instead
-        sem.V()
-        alignTo("O", debug)
-        ASX, ASY = sem.ReportAlignShift()[4:6]
-        startErr = np.hypot(ASX, ASY)
-        log(f"Switch alignment (View at {startTilt} deg) error in X | Y: {round(ASX, 0)} nm | {round(ASY, 0)} nm")
+    log(f"Re-anchoring tracking target at {switchTilt} deg ({'positive' if pn == 1 else 'negative'} branch)...", style=1)
+    if verifyAtStart:
+        sem.TiltTo(startTilt)                                                                   # small move back to the start tilt
+    sem.SetImageShift(position[0][pn]["ISXset"], position[0][pn]["ISYset"])                     # start from the tracking setpoint of this branch, not the IS left over from the last data target
+    baseISX, baseISY, *_ = sem.ReportImageShift()                                               # baseline for the correction: what the alignments below actually add
+    if verifyAtStart and "viewfile" in target.keys():
+        startErr = alignViewTwice(target["viewfile"], f"View at {startTilt} deg")
         if startErr > tgtAlignTol:
             log(f"WARNING: Tracking target could not be verified at the start tilt ({round(startErr)} nm > {tgtAlignTol} nm tolerance).")
     sem.TiltTo(switchTilt)                                                                      # tilt to the switch tilt
+    sem.Delay(delayTilt, "s")                                                                   # let the stage settle before the images below are taken
     # Independent quality check: View reference
     viewErr = np.inf
     if "viewfile" in target.keys():
-        sem.ReadOtherFile(0, "O", target["viewfile"])
-        sem.V()
-        alignTo("O", debug)
-        ASX, ASY = sem.ReportAlignShift()[4:6]
-        viewErr = np.hypot(ASX, ASY)
-        log(f"Switch alignment (View at {switchTilt} deg) error in X | Y: {round(ASX, 0)} nm | {round(ASY, 0)} nm")
-    # Fixed anchor: Preview (target) reference, aligned last so the final image shift is anchored to it
+        viewErr = alignViewTwice(target["viewfile"], f"View at {switchTilt} deg")
+    # Fixed anchor: Preview (target) reference, aligned last so the final image shift is anchored to it.
+    # With a View tracking series there is no Preview image to anchor to - the Preview reference is a Record-mag
+    # image of a different area - so the View reference from above is the anchor, and the two-reference
+    # agreement check below does not apply.
     prevErr = np.inf
-    if "tgtfile" in target.keys():
+    trackIsView = trackInView and target.get("LDArea") == "V"
+    if "tgtfile" in target.keys() and not trackIsView:
         sem.ReadOtherFile(0, "O", target["tgtfile"])                                            # reads tgt file for first AlignTo instead
         sem.L()
         alignTo("O", debug)
@@ -879,34 +981,47 @@ def reanchorTrackingAtSwitch(switchTilt, pn):
         prevErr = np.hypot(ASX, ASY)
         log(f"Switch alignment (Prev at {switchTilt} deg) error in X | Y: {round(ASX, 0)} nm | {round(ASY, 0)} nm")
     else:
-        log("NOTE: switchAli: no Preview (target) reference saved for the tracking target, using the View reference as the anchor.")
+        if trackIsView:
+            log("NOTE: switchAli: the tracking target is a View series (trackInView), so its saved View reference is the anchor and no Preview reference is used.")
+        else:
+            log("NOTE: switchAli: no Preview (target) reference saved for the tracking target, using the View reference as the anchor.")
     # Use the two references as independent checks, report agreement/disagreement instead of choosing
     if viewErr < np.inf and prevErr < np.inf:
         if viewErr <= tgtAlignTol and prevErr <= tgtAlignTol:
             log(f"NOTE: Switch references agree (View {round(viewErr)} nm, Preview {round(prevErr)} nm, both within the {tgtAlignTol} nm tolerance).")
         else:
             log(f"NOTE: Switch references disagree: View error {round(viewErr)} nm vs Preview error {round(prevErr)} nm (tolerance {tgtAlignTol} nm). The Preview reference is the fixed anchor.")
-    if "tgtfile" in target.keys() and prevErr > tgtAlignTol and viewErr <= tgtAlignTol:          # anchor failed but the View is acceptable: explicit fallback
+    if "tgtfile" in target.keys() and not trackIsView and prevErr > tgtAlignTol and viewErr <= tgtAlignTol:   # anchor failed but the View is acceptable: explicit fallback
         log("NOTE: Preview reference exceeded the tolerance while the View reference is acceptable, re-anchoring with the View reference instead.")
-        sem.ReadOtherFile(0, "O", target["viewfile"])
-        sem.V()
-        alignTo("O", debug)
-        ASX, ASY = sem.ReportAlignShift()[4:6]
-        log(f"Switch alignment (View at {switchTilt} deg, re-aligned) error in X | Y: {round(ASX, 0)} nm | {round(ASY, 0)} nm")
-        prevErr = np.hypot(ASX, ASY)
-    anchorErr = prevErr if "tgtfile" in target.keys() else viewErr
+        prevErr = alignViewTwice(target["viewfile"], f"View at {switchTilt} deg, re-aligned")
+    anchorErr = prevErr if ("tgtfile" in target.keys() and not trackIsView) else viewErr
     if anchorErr > tgtAlignTol:
-        log(f"WARNING: Tracking target could not be re-anchored within the tolerance ({tgtAlignTol} nm) at the first branch switch. Continuing with the current alignment.")
-    oldISXset, oldISYset = position[0][pn]["ISXset"], position[0][pn]["ISYset"]                    # setpoint before the re-anchor, to compute the applied correction
-    position[0][pn]["ISXset"], position[0][pn]["ISYset"], *_ = sem.ReportImageShift()               # store re-anchored IS so the switch image uses it
-    dISX, dISY = position[0][pn]["ISXset"] - oldISXset, position[0][pn]["ISYset"] - oldISYset
-    if abs(dISX) > 0 or abs(dISY) > 0:                                                             # propagate the re-anchor correction to the other targets (shared drift) on both branches
+        log(f"WARNING: The reference match for the tracking target is {round(anchorErr)} nm at {switchTilt} deg ({tgtAlignTol} nm tolerance). The correction is still propagated so that all targets stay together, but check the reference images - a poor match usually means a bad View or Preview reference.")
+    # The tracking target takes the freshly measured IS, so its own switch image starts from the re-anchored
+    # position instead of the setpoint it was predicted from.
+    position[0][pn]["ISXset"], position[0][pn]["ISYset"], *_ = sem.ReportImageShift()
+
+    # Correction that the re-alignment actually applied: the difference between the setpoint the alignment
+    # started from and the image shift it converged to, measured in the same context. It does NOT contain the
+    # tilt-induced specimen movement, because that is handled per target by calcSSChange in Tilt(); a value taken
+    # across the tilt would apply it twice.
+    dISX = position[0][pn]["ISXset"] - baseISX
+    dISY = position[0][pn]["ISYset"] - baseISY
+
+    # Propagate to every target OF THIS BRANCH, unconditionally - see DESIGN CONTRACT 1 at the top of this file.
+    # The offset belongs to the whole group because every target's image shift is chained to the tracking
+    # target's; keeping it in the tracking target alone would leave all the others off by exactly this amount.
+    # Only pn is shifted: each branch is anchored separately and each anchor measures its own setpoint, so
+    # shifting the other branch too would overwrite a value it measured independently.
+    # A poor match or a suspiciously large value is reported, never withheld - withholding would split the
+    # tracking target from the data targets, which is worse than a poor but consistent placement.
+    if abs(dISX) > 0 or abs(dISY) > 0:
+        if float(np.hypot(dISX, dISY)) > imageShiftLimit:
+            log(f"WARNING: The re-anchor correction is {round(float(np.hypot(dISX, dISY)), 2)} um, more than imageShiftLimit ({imageShiftLimit} um). It is propagated anyway, but check the reference images of the tracking target - a correction this large usually means a bad match.")
         for i in range(1, len(position)):
-            position[i][1]["ISXset"] += dISX
-            position[i][1]["ISYset"] += dISY
-            position[i][2]["ISXset"] += dISX
-            position[i][2]["ISYset"] += dISY
-        log(f"NOTE: Switch re-anchor correction propagated to all targets: x = {round(dISX, 2)} um | y = {round(dISY, 2)} um")
+            position[i][pn]["ISXset"] += dISX
+            position[i][pn]["ISYset"] += dISY
+        log(f"NOTE: Re-anchor correction propagated to all targets of this branch: x = {round(dISX, 2)} um | y = {round(dISY, 2)} um")
 
 def log(text, color=0, style=0):
     if text.startswith("DEBUG:") and not debug:
@@ -927,6 +1042,22 @@ def log(text, color=0, style=0):
         sem.SetNextLogOutputStyle(style, color)
     sem.EchoBreakLines(text)
 
+def saveLog():
+    """Save the log WITHOUT ever opening a file dialog, so an unattended acquisition is not blocked.
+
+    SaveLog() with no argument saves to the current log file, but if no file is defined it asks the
+    user for a filename - and a dialog in the middle of an Acquire at Items pass stops the batch. The
+    file is therefore named explicitly from the target file's directory, the current date/time and
+    the script version, and only the uniqueness suffix of SaveLog is left to SerialEM."""
+    global logFileOpen
+    if logFileOpen:
+        sem.SaveLog()                                                                           # a file is defined, this saves without asking
+        return
+    logDir = curDir if "curDir" in globals() else sem.ReportDirectory()                         # curDir is only set once the targets file is found
+    name = os.path.join(logDir, datetime.now().strftime("%Y%m%d_%H%M%S") + "_PACEtomo_v" + versionPACE)
+    sem.SaveLog(0, name + ".log")                                                               # .log appended: otherwise SaveLog strips ".4" of the version as an extension
+    logFileOpen = True
+
 def breakpoint():
     """Breakpoint for debugging in SerialEM."""
 
@@ -945,12 +1076,17 @@ def Tilt(tilt):
     def calcFocusChange(x, z0):                                                                 # x = array(tilt, n0) => needs to be one array for optimize.curve_fit()
         return z0 * (np.cos(np.radians(x[0])) - np.cos(np.radians(x[0] - increment))) + x[1] * (np.sin(np.radians(x[0])) - np.sin(np.radians(x[0] - increment)))
 
+    def trackArea():
+        """The low dose area the tracking target is acquired in. setTrack/resetTrack used to assume Record,
+        which is no longer the area the tracking target lives in when trackInView is on; they must follow the
+        target's own area or they would apply the tracking exposure/mag to a set that is not being acquired."""
+        if trackUseTrial:
+            return "T"
+        return targets[0].get("LDArea", "R")
+
     def setTrack():
         global trackMag, origMag
-        if trackUseTrial:
-            ld_area = "T"
-        else:
-            ld_area = "R"
+        ld_area = trackArea()
         if trackDefocus < maxDefocus:
             sem.SetDefocus(position[0][pn]["focus"] + trackDefocus - targetDefocus)
         if trackExpTime > 0:
@@ -976,10 +1112,7 @@ def Tilt(tilt):
                 sem.ImageShiftByMicrons(0, SSchange)    
 
     def resetTrack():
-        if trackUseTrial:
-            ld_area = "T"
-        else:
-            ld_area = "R"
+        ld_area = trackArea()
         if trackExpTime > 0:
             sem.RestoreCameraSet(ld_area)
             if zeroExpTime > 0 and tilt == startTilt:
@@ -990,20 +1123,34 @@ def Tilt(tilt):
                 sem.GoToLowDoseArea(ld_area)
 
     global recover
-    global prevPn, prevTilt, switchAliDone
+    global prevPn, anchoredPns
 
-    # First branch switch: re-anchor the tracking target at the start tilt (only once, while all angles are still small)
     pn = 2 if tilt < startTilt else 1
-    if switchAli and not switchAliDone and tilt != startTilt and prevTilt is not None and prevTilt != startTilt and pn != prevPn and abs(tilt - startTilt) <= step:
-        switchAliDone = True
-        reanchorTrackingAtSwitch(tilt, pn)
+
+    # Re-anchor the tracking target on the first image of each branch, while the tilt is still one step away from
+    # the start tilt. Both branches need it, for the same reason: their first image is the only one that is not
+    # aligned to an image of its own branch that was already checked. The negative branch's first image is aligned
+    # to the startTilt image, which is unverified; the positive branch's first image is the START of its own
+    # chain, so an error in the setpoint it inherits from the startTilt is carried into every following tilt. Up
+    # to here only the negative branch was re-anchored, because the old hook fired on the branch CHANGE and the
+    # positive branch's previous tilt is the start tilt itself - in the logs that asymmetry shows up as the
+    # positive branch accumulating several times the alignment error of the negative one over the same range.
+    # The hook runs before the tilt section below and leaves the stage at this angle; the tilt section then takes
+    # its backlash approach to the very same angle, so the exposure is taken from the stage state it always is.
+    # It is not run on a resumed run: the recovery path below has its own anchoring (align to the last tracking
+    # image and pass the buffer shift on), and re-anchoring to the saved reference would mix the two.
+    if not recover and switchAli and pn not in anchoredPns and tilt != startTilt and abs(tilt - startTilt) <= step:
+        anchoredPns.add(pn)
+        # Coming from the far end of the other branch (the actual first switch), the startTilt reference is
+        # re-established before the move; the positive branch's first image follows the start tilt image
+        # directly and already starts from that alignment.
+        reanchorTracking(tilt, pn, verifyAtStart=prevPn is not None and prevPn != pn)
     prevPn = pn
-    prevTilt = tilt
 
     # Tilt if within tilt range, skip branch if not
     if -tiltLimit <= tilt <= tiltLimit:
         if tilt != startTilt:
-            tiltToBreaks(tilt)
+            sem.TiltTo(tilt)
         skip_branch = False
     else:
         log(f"WARNING: Tilt angle [{tilt} degrees] could not be reached. This branch of the tilt series will be aborted.")
@@ -1013,12 +1160,12 @@ def Tilt(tilt):
         increment = -step
         if tilt - step >= -tiltLimit:
             sem.TiltBy(-step)
-            tiltToBreaks(tilt)
+            sem.TiltTo(tilt)
         pn = 2
     else:
         if slowTilt and startTilt < tilt <= tiltLimit:                                                       # on bad stages, better to do backlash as well to enhance accuracy
             sem.TiltBy(-step)
-            tiltToBreaks(tilt)
+            sem.TiltTo(tilt)
         increment = step
         pn = 1
 
@@ -1048,6 +1195,8 @@ def Tilt(tilt):
         if checkDewar: checkFilling()
         if trackUseTrial:
             sem.T()
+        elif trackInView and targets[0].get("LDArea") == "V":
+            sem.V()                                                                             # the tracking series is a View series with trackInView
         else:
             sem.L()
         alignTo("O", debug)
@@ -1082,12 +1231,16 @@ def Tilt(tilt):
                 os.replace(os.path.join(curDir, mainTSFile), os.path.join(curDir, mainTSFile) + "~")
                 log("WARNING: Tilt series file already exists. Existing file was renamed.")
             sem.OpenNewFile(mainTSFile)
-            if not tgtPattern and "tgtfile" in targets[pos].keys():
-                if refFromPreview:
-                    temp_ref = os.path.splitext(targets[pos]["tgtfile"])[0] + "_tempref.mrc"
-                    if os.path.exists(temp_ref) and "prevASX" in targets[pos].keys():
-                        sem.ReadOtherFile(0, "O", temp_ref)                                     # reads temp reference from previewAli instead
-
+            # A View tracking series (trackInView) is aligned to its saved View reference instead of the
+            # Preview one: the Preview reference is a Record-mag image of a different area, and matching a View
+            # image against it is the cross-magnification step this mode avoids.
+            if not tgtPattern and trackInView and targets[pos].get("LDArea") == "V" and "viewfile" in targets[pos].keys():
+                sem.ReadOtherFile(0, "O", targets[pos]["viewfile"])                             # reads the View reference for the first AlignTo
+            elif not tgtPattern and "tgtfile" in targets[pos].keys():
+                # The first Record image is always aligned to the saved Preview (target) reference. Anything
+                # else - a temporary reference taken from the setup Preview, or no alignment at all - would
+                # start the series at a position that the saved reference says is wrong, and every following
+                # tilt is chained to that first image.
                 sem.ReadOtherFile(0, "O", targets[pos]["tgtfile"])                              # reads tgt file for first AlignTo instead
 
         sem.AreaForCumulRecordDose(pos + 1)                                                     # set area to accumulate record dose (counting from 1)
@@ -1126,13 +1279,28 @@ def Tilt(tilt):
 ### Autofocus (optional) and tracking TS settings
         if pos == 0:
             if addAF and (tilt - startTilt) % (groupSize * step) == step and abs(tilt - startTilt) > step:
-                sem.G(-1)
-                defocus, *_ = sem.ReportAutoFocus()
+                # Focus at the tracking target's own position, in the Record area: G takes an optional #A that
+                # says WHICH low dose area to focus with, and without it SerialEM uses the Focus area (F) - a
+                # different position on the specimen. The measurement below corrects the focus of the whole
+                # target group, so it has to be taken where the targets are, not where the Focus area points.
+                # #A = -1 means "focus with the Record area", which also gives the higher magnification the
+                # measurement needs; a View image cannot resolve the focus well enough. This is the same call
+                # the fine Z correction uses. Autofocus and data acquisition are separate exposures, so with
+                # trackInView this happens in R while the following image is still taken in V.
+                # Autofocus images are measurements, not data: turn frame saving off for the focus area so they
+                # leave no frame files behind, and restore the camera set afterwards.
+                afFrameSavingOff = disable_frame_saving("R")
+                try:
+                    sem.G(-1, -1)
+                    defocus, *_ = sem.ReportAutoFocus()
+                finally:
+                    if afFrameSavingOff:
+                        sem.RestoreCameraSet("R")
                 focuserror = float(defocus) - targetDefocus
                 for i in range(0, len(position)):
                     position[i][pn]["focus"] -= focuserror
                 sem.SetDefocus(position[pos][pn]["focus"])
-                sem.GoToLowDoseArea(targets[pos]["LDArea"])
+                sem.GoToLowDoseArea(targets[pos]["LDArea"])                                          # G leaves the camera in R; go back to the acquisition area
 
             if trackUseTrial:
                 sem.GoToLowDoseArea("T")
@@ -1164,7 +1332,7 @@ def Tilt(tilt):
         bufISXpre = 0                                                                           # only non 0 if two tracking images are taken
         bufISYpre = 0
         corrASX = corrASY = None                                                            # residual after the alignment of this tilt, only set if an alignment was performed
-        if tilt != startTilt or (not tgtPattern and "tgtfile" in targets[pos].keys() and not noZeroRecAli): # align to previous image if it exists 
+        if tilt != startTilt or (not tgtPattern and ("tgtfile" in targets[pos].keys() or (trackInView and targets[pos].get("LDArea") == "V" and "viewfile" in targets[pos].keys()))):   # align to previous image if it exists (on the start tilt: to the saved reference)
             if pos != 0: 
                 sem.LimitNextAutoAlign(alignLimit)                                              # gives maximum distance for AlignTo to avoid runaway tracking
             alignTo("O", debug)
@@ -1290,7 +1458,7 @@ def Tilt(tilt):
         log(f"[{pos + 1}] Reality: y = {round(position[pos][pn]['SSY'], 3)} microns")
         log(f"[{pos + 1}] Focus change: {round(focuschange, 3)} microns | Focus correction: {round(focuscorrection, 3)} microns")
         log(f"[{pos + 1}] Alignment error: x = {round(aErrX * 1000)} nm | y = {round(aErrY * 1000)} nm")
-        if corrASX is not None:                                                                 # per-tilt correction and immediate post-alignment residual (diagnostics for stage vs tracking errors)
+        if corrASX is not None:                                                                 # per-tilt correction and post-alignment residual (stage vs tracking diagnostics)
             corrX, corrY = is2ssMatrix @ np.array([bufISX + bufISXpre, bufISY + bufISYpre])
             log(f"[{pos + 1}] Correction: x = {round(corrX, 2)} um | y = {round(corrY, 2)} um | Post-alignment residual: x = {round(corrASX, 0)} nm | y = {round(corrASY, 0)} nm")        
 
@@ -1334,7 +1502,12 @@ def Tilt(tilt):
                                                           position[pos][pn]["shifts"], p0=(position[pos][pn]["z0"]))
         position[pos][pn]["z0"] = position[pos][pn]["z0"][0]
 
-        if doCtfFind:
+        # CTF fitting is skipped for a View tracking series: its defocus search range comes from the Record
+        # defocus settings, so fitting a View image either fails or returns a value that means nothing, and a
+        # bad value would be fed into refineGeo, which then overwrites z0 for every target. A tracking series
+        # is not reconstructed from, so there is nothing to lose by skipping it.
+        skipCtf = trackInView and pos == 0
+        if doCtfFind and not skipCtf:
             try:
                 sem.NoMessageBoxOnError(1)
                 cfind = sem.CtfFind("A", (min(maxDefocus, trackDefocus) - 2), min(-0.2, minDefocus + 2))
@@ -1344,7 +1517,7 @@ def Tilt(tilt):
             finally:
                 sem.NoMessageBoxOnError(0)
 
-        if doCtfPlotter:
+        if doCtfPlotter and not skipCtf:
             try:
                 sem.NoMessageBoxOnError(1)
                 cplot = sem.Ctfplotter("A", (min(maxDefocus, trackDefocus) - 2), min(-0.2, minDefocus + 2), 1, 0, pretilt)
@@ -1354,7 +1527,7 @@ def Tilt(tilt):
             finally:
                 sem.NoMessageBoxOnError(0)
 
-        if refineGeo and tilt == startTilt:
+        if refineGeo and tilt == startTilt and not skipCtf:
             if doCtfPlotter:
                 geo[0].append(position[pos][pn]["SSX"])
                 geo[1].append(position[pos][pn]["SSY"])
@@ -1382,9 +1555,9 @@ def Tilt(tilt):
             sem.AddToAutodoc("EucentricOffset", str(position[pos][pn]["z0"]))
             if tgtMontage:
                 sem.AddToAutodoc("PixelShiftFromCenter", "0 0")
-            if doCtfFind:
+            if doCtfFind and not skipCtf:
                 sem.AddToAutodoc("CtfFind", str(cfind[0]))
-            if doCtfPlotter:
+            if doCtfPlotter and not skipCtf:
                 sem.AddToAutodoc("Ctfplotter", str(cplot[0]))
             writeAutodoc()
 
@@ -1397,7 +1570,10 @@ def Tilt(tilt):
 
         if minCounts > 0:
             meanCounts = sem.ReportMeanCounts()
-            expTime, *_ = sem.ReportExposure("R")
+            # Use the exposure of the area this target is actually acquired in: with trackInView the tracking
+            # target is in View, and comparing its View counts against the Record exposure would report a dose
+            # rate that is too high by the ratio of the two exposure times.
+            expTime, *_ = sem.ReportExposure(targets[pos]["LDArea"])
             if meanCounts / expTime < minCounts:
                 position[pos][pn]["skip"] = True
                 log(f"WARNING: Target [{pos + 1}] was too dark. This branch will be aborted.")
@@ -1414,6 +1590,53 @@ def Tilt(tilt):
 
     if recover:
         recover = False    
+
+def tiltSchemeOrder(startTilt, minTilt, maxTilt, step, groupSize):
+    """Tilt angles in acquisition order, exactly as the loop below produces them. With freeStartTilt the
+    first three exposures are startTilt, startTilt - step and startTilt + step before the grouped scheme,
+    so the first branch switch happens at the smallest angles; otherwise the order is startTilt first,
+    then groupSize images up and groupSize images down, repeating. Angles outside [minTilt, maxTilt] are
+    left out, which is what the loop achieves by skipping a branch once it reaches the end of the range."""
+    branchsteps = max(maxTilt - startTilt, abs(minTilt - startTilt)) / groupSize / step
+    order = [startTilt]
+    plusTilt = minusTilt = startTilt
+    if freeStartTilt:
+        if startTilt - step >= minTilt:
+            order.append(startTilt - step)
+            minusTilt = startTilt - step
+        if startTilt + step <= maxTilt:
+            order.append(startTilt + step)
+            plusTilt = startTilt + step
+    for i in range(int(np.ceil(branchsteps))):
+        for j in range(groupSize):
+            plusTilt += step
+            if minTilt <= plusTilt <= maxTilt:
+                order.append(plusTilt)
+        for j in range(groupSize):
+            minusTilt -= step
+            if minTilt <= minusTilt <= maxTilt:
+                order.append(minusTilt)
+    return order
+
+def logTiltScheme(resumeFrom=0):
+    """Write the tilt scheme of this run to the log before the acquisition starts: the angle order, how
+    many images that is, and where each branch ends. The per-image lines during the run only show the
+    current angle, so this is the one place where the whole sequence can be checked at a glance.
+    resumeFrom > 0 marks a resumed run: its remaining order is rebuilt from the saved run file and the
+    measured tilts, so only the position it resumes at is logged instead of a predicted remainder."""
+    order = tiltSchemeOrder(startTilt, minTilt, maxTilt, step, groupSize)
+    if freeStartTilt:
+        log(f"Tilt scheme: {len(order)} images, {startTilt} deg first, then {startTilt - step} and {startTilt + step} deg (free start), then groups of {groupSize} up and down")
+    else:
+        log(f"Tilt scheme: {len(order)} images, {startTilt} deg first, then groups of {groupSize} up and down")
+    log("    " + " ".join([str(int(angle)) if float(angle).is_integer() else str(angle) for angle in order]))
+    plusEnd = max([angle for angle in order if angle >= startTilt], default=startTilt)
+    minusEnd = min([angle for angle in order if angle <= startTilt], default=startTilt)
+    log(f"Branch ends: positive {plusEnd} deg, negative {minusEnd} deg")
+    if plusEnd != maxTilt or minusEnd != minTilt:
+        log(f"WARNING: The scheme does not reach the configured range ({minTilt} to {maxTilt} deg): it ends at {minusEnd} and {plusEnd} deg. Check that startTilt and step divide the range evenly.")
+    if resumeFrom > 0:
+        log(f"Resuming after image {resumeFrom} of {len(order)}; the remaining order is rebuilt from the saved run file, so it can differ from the list above.")
 
 def dumpVars(filename):
     output = "# PACEtomo settings from " + datetime.now().strftime("%d.%m.%Y %H:%M:%S") + "\n"
@@ -1500,6 +1723,7 @@ else:
     log("WARNING: Camera frame path could not be obtained for your camera.")
 
 sem.SaveLogOpenNew(navNote.split("_tgts")[0])
+logFileOpen = True                                                                              # a log file is now defined, so saveLog() saves without asking for a name
 
 log(f"PACEtomo Version {versionPACE}", color=5, style=1)
 sem.ProgramTimeStamps()
@@ -1576,6 +1800,27 @@ while os.path.exists(os.path.join(curDir, fileStem + "_run" + str(counter).zfill
     counter += 1
 runFileName = os.path.join(curDir, fileStem + "_run" + str(counter).zfill(2) + ".txt")
 
+### Flash the FEG for this target group
+# One run of this script is one target group (one Acquire at Items pass), and this is the only place the gun is
+# flashed: at the very start, BEFORE the group's first image. The old hook sat at the end of the tilt-series loop,
+# i.e. between two targets of the same group, so the targets that followed a flash were acquired under a different
+# emission than the ones before it.
+# The check has to stay here and not further down: Tilt(startTilt) is called in the fresh-run branch below and
+# takes the group's first image, so a flash placed after it would leave that first image, and the whole start-tilt
+# anchor every other image is chained to, on the old emission.
+#   - flashInterval (hours) alone decides, counted from the last flash in the persistent variable PACEfegTime.
+#     There is deliberately NO unconditional flash: one run of the script is one target group, and a group is
+#     often repeated within minutes - a STOP and a new Acquire at Items after noticing a wrong setting, a
+#     re-collection of a single group, a crash and restart. Flashing on each of those would wear the tip with no
+#     benefit, because only minutes have passed since the last one. The only exception is the very first flash
+#     ever, when PACEfegTime does not exist yet and the emission's age is genuinely unknown.
+#   - A dewar refill flashes as part of the refill (checkFilling) where the gun is idle anyway.
+# On a Krios (cryoARM = False) the interval is not used: SerialEM's FlashingAdvised decides, because a flash that
+# is not advisable cannot be forced there.
+FEG_FLASHED_BEFORE_GROUP = checkColdFEG()
+if FEG_FLASHED_BEFORE_GROUP:
+    log("NOTE: The gun was flashed before this target group, so all its tilt series start from the same emission.")
+
 ### Initial actions
 if not recover:
     log("Moving to target area...")
@@ -1592,29 +1837,34 @@ if not recover:
             sem.MoveStageTo(curX, curY, groupZ)
         else:
             log(f"Stage Z is already at the Z of this target group ({round(curZ, 2)} um, Navigator item [{navID}]).")
+
     if fineZ:
-        sem.SetCameraArea("V", "F")                                                             # set View to Full for the fine Z correction (restored below)
-        log("Correcting residual eucentric Z at the tracking target...")                         # residual correction only: the lamella eucentric height should be set before the map (e.g. with z_by_v), this refines the tracking target to it
-        sem.SaveFocus()
-        sem.SetEucentricFocus(1)                                                                 # set standard (eucentric) focus, suppress error if not calibrated
+        log("Correcting residual eucentric Z at the tracking target...")                         # residual correction only (the lamella height is set beforehand, e.g. with z_by_v)
         totalZcorr = 0                                                                           # accumulate the applied corrections for the final report
-        for eucIter in range(10):                                                                # fine eucentric Z like Z_byV with fineMag=1
-            sem.G(-1, -1)                                                                        # measure defocus in the Record low-dose area
-            defocus, *_ = sem.ReportAutoFocus()
-            neededZ = defocus - eucentricTargetDefocus
-            log(f"Eucentric Z iteration {eucIter + 1}: defocus {round(defocus, 2)} um, correction {round(neededZ, 2)} um")
-            if abs(neededZ) < fineZTol:                                                          # converged
-                break
-            sem.MoveStage(0, 0, -neededZ)                                                        # move Z to null the defocus error
-            totalZcorr += neededZ
-        sem.UpdateItemZ()
-        log(f"NOTE: Total residual Z correction at the tracking target: {round(totalZcorr, 2)} um")  # small values confirm the lamella was eucentric before the map
-        sem.RestoreFocus()
-        sem.RestoreCameraSet("V")
+        try:
+            sem.GoToLowDoseArea("R")                                                             # always measure in the Record area...
+            sem.SetEucentricFocus(1)                                                             # ...at standard focus, so the defocus readout is 0 (error suppressed if not calibrated)
+            disable_record_frame_saving()                                                        # the autofocus images below must not be saved as frames
+            for eucIter in range(10):                                                            # fine eucentric Z like Z_byV with fineMag=1
+                sem.G(-1, -1)                                                                    # measure defocus in the Record low-dose area (at 0 defocus)
+                defocus, *_ = sem.ReportAutoFocus()
+                neededZ = defocus - eucentricTargetDefocus
+                log(f"Eucentric Z iteration {eucIter + 1}: defocus {round(defocus, 2)} um, correction {round(neededZ, 2)} um")
+                if abs(neededZ) < fineZTol:                                                      # converged
+                    break
+                sem.MoveStage(0, 0, -neededZ)                                                    # move Z to null the defocus error
+                totalZcorr += neededZ
+            sem.UpdateItemZ()
+            log(f"NOTE: Total residual Z correction at the tracking target: {round(totalZcorr, 2)} um")  # small values confirm the lamella was eucentric before the map
+        finally:
+            sem.RestoreCameraSet("R")                                                            # undo the frame saving change
+            sem.SetEucentricFocus(1)                                                             # standard focus while still in R, BEFORE entering V, so the View area defocus offset applies relative to it
+            sem.GoToLowDoseArea("V")
     else:
         log("NOTE: Skipping the eucentric Z correction (fineZ = False). The lamella eucentric height has to be set on the map before target selection (e.g. with the z_by_v script).")
-
     log("Realigning to target 1...")
+
+    
     if alignToP:
         x, y, binning, exp, *_ = sem.ImageProperties("P")
         sem.SetExposure("V", exp)
@@ -1706,18 +1956,26 @@ if not recover:
             geoXYZ = [[], [], []]
             sem.GoToLowDoseArea("R")
             ISX0, ISY0, *_ = sem.ReportImageShift()
-            for i in range(len(geoPoints)):
-                sem.ImageShiftByMicrons(geoPoints[i][0], geoPoints[i][1])
-                sem.G(-1)
-                defocus, *_ = sem.ReportAutoFocus()
-                drift = sem.ReportFocusDrift()
-                if abs(defocus) >= 0.01 and np.linalg.norm(drift) >= 0.01:
-                    geoXYZ[0].append(geoPoints[i][0])
-                    geoXYZ[1].append(geoPoints[i][1])
-                    geoXYZ[2].append(defocus)
-                else:
-                    log("WARNING: Measured defocus is 0. This geo point will not be considered.")
-                sem.SetImageShift(ISX0, ISY0)                                                   # reset IS to center position
+            geoFrameSavingOff = disable_frame_saving("R")                                       # geometry autofocus images are measurements, not data
+            try:
+                for i in range(len(geoPoints)):
+                    sem.ImageShiftByMicrons(geoPoints[i][0], geoPoints[i][1])
+                    # #A = -1 focuses with the Record area, i.e. at the position the image shift just moved to. With
+                    # the bare G(-1) SerialEM would use the Focus area (F) instead, which is a fixed spot on the
+                    # specimen, so every point of the geometry measurement would be measured in the same wrong place.
+                    sem.G(-1, -1)
+                    defocus, *_ = sem.ReportAutoFocus()
+                    drift = sem.ReportFocusDrift()
+                    if abs(defocus) >= 0.01 and np.linalg.norm(drift) >= 0.01:
+                        geoXYZ[0].append(geoPoints[i][0])
+                        geoXYZ[1].append(geoPoints[i][1])
+                        geoXYZ[2].append(defocus)
+                    else:
+                        log("WARNING: Measured defocus is 0. This geo point will not be considered.")
+                    sem.SetImageShift(ISX0, ISY0)                                               # reset IS to center position
+            finally:
+                if geoFrameSavingOff:
+                    sem.RestoreCameraSet("R")
             if len(geoXYZ[0]) >= 3:
                 ##########
                 # Source: https://math.stackexchange.com/q/99317
@@ -1790,7 +2048,7 @@ if not recover:
         sem.Copy("A", "O")
         curTilt = int(round(float(sem.ReportTiltAngle())))
 
-    log(f"Walking to start tilt: {startTilt - step} deg, then {startTilt} deg...")                   # always logged before the final tilt approach
+    log(f"Backlash approach to start tilt: {startTilt - step} deg, then {startTilt} deg...")        # always reached from below, so the stage backlash is taken out
     sem.TiltTo(startTilt - step)
     sem.TiltTo(startTilt)
 
@@ -1798,7 +2056,27 @@ if not recover:
     alignTo("O", debug)
     sem.GoToLowDoseArea("R")
 
-    if not tgtPattern and previewAli:
+    # The tracking target is the anchor for every following tilt and every target: its Image shift is
+    # inherited by all of them, and it is the one target that the setup loop below does not re-align
+    # (i != 0). Its position therefore has to be verified against the View reference saved during target
+    # selection right here, at the start tilt, with the same tolerance the data targets get.
+    if not tgtPattern and "viewfile" in targets[0].keys():
+        log("Verifying the tracking target against its saved View reference at the start tilt...")
+        for trackAlignTry in range(max(1, int(tgtAlignTries))):                                 # refines: each attempt starts from the shift the previous one converged to
+            sem.ReadOtherFile(0, "O", targets[0]["viewfile"])
+            sem.V()
+            alignTo("O", debug)
+            ASX, ASY = sem.ReportAlignShift()[4:6]
+            trackErr = float(np.hypot(ASX, ASY))
+            log(f"Tracking target alignment (View) error in X | Y: {round(ASX, 0)} nm | {round(ASY, 0)} nm")
+            if trackErr <= tgtAlignTol:
+                break
+            log(f"WARNING: Tracking target is {round(trackErr)} nm from its saved View reference, exceeding the {tgtAlignTol} nm tolerance. Retrying...")
+        else:
+            log(f"WARNING: The tracking target could not be aligned to its saved View reference within {tgtAlignTol} nm ({round(trackErr)} nm) after {max(1, int(tgtAlignTries))} attempts. Collecting anyway, but every target inherits this offset - check the tracking reference or the stage.")
+        sem.GoToLowDoseArea(targets[0].get("LDArea", "R") if trackInView else "R")
+
+    if not tgtPattern and previewAli and not (trackInView and targets[0].get("LDArea") == "V"):
         log("Tilt section: loading the tracking map into buffer O...")
         sem.LoadOtherMap(navID, "O")                                                            # preview ali before first tilt image is taken
         log("Tilt section: acquiring an image to match the tracking map...")
@@ -1811,8 +2089,17 @@ if not recover:
     SSX0, SSY0 = sem.ReportSpecimenShift()
 
     log("Tilt section: running full autofocus (focus to target)...")
-    sem.G()
-    focus0 = float(sem.ReportDefocus())
+    # #A = -1 focuses with the Record area instead of the Focus area (F), so the full autofocus is done at the
+    # tracking target's own position at the high magnification. Without it, SerialEM uses the F conset, which is
+    # a different spot on the specimen - the focus0 derived from it would then be the focus of another place.
+    # Frame saving is off around it: this autofocus takes several images and none of them is data.
+    fullAF = disable_frame_saving("R")
+    try:
+        sem.G(1, -1)
+        focus0 = float(sem.ReportDefocus())
+    finally:
+        if fullAF:
+            sem.RestoreCameraSet("R")
     log(f"Tilt section: autofocus done, focus0 = {round(focus0, 2)} um")
     positionFocus = focus0                                                                      # set maxDefocus as focus0 and add focus steps in loop
     minFocus0 = focus0 - maxDefocus + minDefocus
@@ -1841,6 +2128,45 @@ if not recover:
         sem.SetDefocus(min(focus0, focus0 - 5 - targetDefocus))                                 # set defocus for Preview to at least -5 micron
 ### Target setup
     log(f"Setting up {len(targets)} targets...")
+
+    # The tracking target exists to be tracked: it is the anchor every other target's image shift is chained to,
+    # so it wants the largest field of view and the least dose, not the best resolution. With trackInView it is
+    # acquired in the View low dose area instead of Record - the View mag sees a much wider area, so the same
+    # specimen movement is a smaller fraction of the frame and the correlation is less likely to run out of
+    # overlap. Only the acquisition area changes: its reference (viewfile) and its .mrc chain are the same
+    # files as before, so nothing else in the script has to know about the switch.
+    # A View tracking series cannot be CTF-fitted with the Record search range, so CTF fitting is skipped for it
+    # (see skipCtf below). That is not a conflict with the defocus measurement: the defocus of the tracking
+    # target is taken by the AUTOFOCUS in R at the tracking position - a separate exposure from the acquisition -
+    # which is what addAF and the full autofocus before the tilt section use. So trackInView does not need to be
+    # overridden for a defocus task; the two steps simply use different low dose areas, which is exactly how it
+    # should work.
+    measuresDefocus = bool(doCtfFind or doCtfPlotter or refineGeo)
+    if trackInView and measuresDefocus:
+        enabled = [name for name, on in (("doCtfFind", doCtfFind), ("doCtfPlotter", doCtfPlotter), ("refineGeo", refineGeo)) if on]
+        log(f"NOTE: trackInView is on and this run measures defocus ({', '.join(enabled)}), so CTF fitting and refineGeo are skipped for the tracking target: its series is acquired in View, and a CTF search range taken from the Record settings does not apply to a View image. The defocus of the tracking target itself is still measured by the Record autofocus at its position (G -1 -1), which is a separate exposure from the acquisition and is unaffected by trackInView.")
+
+    if trackInView and len(targets) > 0 and not targets[0].get("skip") == "True":
+        if "LDArea" in targets[0].keys() and targets[0]["LDArea"] != "V":
+            log(f"NOTE: trackInView is on, so the tracking target is acquired in the View low dose area (it was '{targets[0]['LDArea']}'). Its field of view is larger; its autofocus still runs in Record at the same position. The data targets are unaffected.")
+        elif "LDArea" not in targets[0].keys():
+            log("NOTE: trackInView is on, so the tracking target is acquired in the View low dose area instead of Record. Its field of view is larger; its autofocus still runs in Record at the same position. The data targets are unaffected.")
+        targets[0]["LDArea"] = "V"
+        # The tracking series is kept as a plain .mrc stack - it is the alignment chain and the resume anchor -
+        # but its frames are not worth the disk and write time, since no reconstruction is ever made from a
+        # tracking series. SetDoseFracParams takes #D (dose fractionation) before #S (frame saving) and #D cannot
+        # be read back, so turning saving off cleanly means leaving dose fractionation alone and only touching
+        # frame saving; if the call is not available the run continues with frames, which is harmless.
+        if all(t.get("LDArea") == "V" for t in targets[1:] if t.get("skip") != "True"):
+            log("WARNING: trackInView is on and every target is in the View area, so turning frame saving off for View would affect the data targets too. Frames are left as they are.")
+        else:
+            try:
+                sem.SetDoseFracParams("V", 0, 0)                                                # #D unchanged, frame saving off for the View set
+                log("NOTE: Frame saving is off for the tracking series (View set). Its .mrc stack is still written, since it is the alignment chain and the resume anchor.")
+            except Exception as e:
+                log(f"WARNING: Could not turn off frame saving for the View set ({e}). The tracking series will save frames as before.")
+        if "tgtfile" in targets[0].keys():
+            log("NOTE: The tracking target's Preview (tgtfile) reference is not used for a View tracking series; its saved View reference (viewfile) is the anchor.")
 
     posTemplate = {"SSX": 0, "SSY": 0, "focus": 0, "z0": 0, "n0": 0, "shifts": [], "angles": [], "ISXset": 0, "ISYset": 0, "ISXali": 0, "ISYali": 0, "dose": 0, "sec": 0, "offCount": 0, "skip": False}
     position = []
@@ -1879,11 +2205,25 @@ if not recover:
 
         sem.ImageShiftByMicrons(float(tgt["SSX"]), float(tgt["SSY"]) * tiltScaling)             # apply relative shifts to find out absolute IS after realign to item
         if (previewAli or viewAli):                                                             # adds initial dose, but makes sure start tilt image is on target
-            for tgtAlignTry in range(2):                                                        # retry the alignment once if the residual error exceeds the tolerance
+            # Up to tgtAlignTries attempts to centre the target within tgtAlignTol. AlignTo reports the residual of
+            # the image it is given, so re-running it on an already corrected position refines the result instead
+            # of repeating it. (Resetting to the nominal setpoint first, as the old single retry did, threw away
+            # the correction that had just been measured and reproduced the same answer - the retry could only ever
+            # win by luck.) Each attempt restarts from the closest position found so far, so a wandering
+            # correlation cannot drag the target away from a close position it has already reached, and a run that
+            # hits the end of AlignTo's search range does not end on its worst attempt.
+            # The tolerance is a stopping criterion, not a reason to give up: failing it costs another attempt,
+            # never the target, so all tgtAlignTries are used unless one of them gets inside the tolerance.
+            bestErr = np.inf
+            bestIS = None
+            converged = False
+            for tgtAlignTry in range(max(1, int(tgtAlignTries))):
+                if tgtAlignTry > 0:
+                    log(f"NOTE: Retrying the target alignment (attempt {tgtAlignTry + 1} of {max(1, int(tgtAlignTries))})...")
+                    if bestIS is not None:                                                      # restart from the closest position found so far, not from the last attempt
+                        sem.GoToLowDoseArea(tgt["LDArea"])
+                        sem.SetImageShift(float(bestIS[0]), float(bestIS[1]))
                 ASX = ASY = 0                                                                   # no alignment performed, nothing to check
-                if tgtAlignTry > 0:                                                             # reset image shift and re-apply the target shift for a clean second attempt
-                    sem.SetImageShift(ISX0, ISY0)
-                    sem.ImageShiftByMicrons(float(tgt["SSX"]), float(tgt["SSY"]) * tiltScaling)
                 if alignToP:
                     x, y, binning, exp, *_ = sem.ImageProperties("P")
                     sem.SetExposure("V", exp)
@@ -1905,7 +2245,7 @@ if not recover:
                         sem.ReadOtherFile(0, "O", tgt["tgtfile"])                               # reads tgt file for first AlignTo instead
                         sem.L()
                         alignTo("O", debug)
-                        AISX, AISY, ASX, ASY = sem.ReportAlignShift()[2:6]
+                        _, _, ASX, ASY = sem.ReportAlignShift()[2:6]
                         log(f"Target alignment (Prev) error in X | Y: {round(ASX, 0)} nm | {round(ASY, 0)} nm")
                     elif "viewfile" in tgt.keys() and previewAli and tgt["LDArea"] != "V":
                         # Use align between mags to align preview image to view image
@@ -1927,25 +2267,31 @@ if not recover:
                         elif tgt["LDArea"] == "S":
                             sem.Search()
                         sem.AlignBetweenMags("O", -1, -1, -1)
-                        AISX, AISY, ASX, ASY = sem.ReportAlignShift()[2:6]
+                        _, _, ASX, ASY = sem.ReportAlignShift()[2:6]
                         defocus_offset = max(-10, sem.ReportLDDefocusOffset("V"))
                         if defocus_offset != 0:
                             sem.ChangeFocus(-defocus_offset)                                    # Reset focus
                         log(f"Target alignment (Pv2V) error in X | Y: {round(ASX, 0)} nm | {round(ASY, 0)} nm")           
 
-                    # Save preview image as new reference
-                    if refFromPreview:
-                        sem.OpenNewFile(os.path.splitext(tgt["tgtfile"])[0] + "_tempref.mrc")
-                        sem.S()
-                        sem.CloseFile()
-                        position[-1][0]["ISXali"] = AISX                                        # Save shifts to real reference
-                        position[-1][0]["ISYali"] = AISY 
-
-                if np.hypot(ASX, ASY) <= tgtAlignTol:                                            # residual alignment error is within tolerance
+                tryY = float(np.hypot(ASX, ASY))
+                if tryY < bestErr:                                                              # keep the closest attempt, so a diverging run ends on its best position
+                    # Read the shift in the same low dose area the final ISXset/ISYset is read in (below).
+                    # ReportImageShift is adjusted for the low dose area shift, so a value taken in View after a
+                    # View alignment is on a different basis than the one stored for the tilt series.
+                    sem.GoToLowDoseArea(tgt["LDArea"])
+                    bestErr = tryY
+                    bestIS = sem.ReportImageShift()[:2]
+                else:
+                    log(f"NOTE: Attempt {tgtAlignTry + 1} did not get closer than the best so far ({round(tryY)} nm vs {round(bestErr)} nm); the next attempt starts again from that best position.")
+                if tryY <= tgtAlignTol:                                                         # residual alignment error is within tolerance
+                    converged = True
                     break
-                log(f"WARNING: Target alignment error ({round(float(np.hypot(ASX, ASY)))} nm) exceeds tolerance ({tgtAlignTol} nm). Retrying alignment...")
-            else:                                                                               # target could not be centered within tolerance
-                log(f"WARNING: Target [{str(i + 1).zfill(3)}] could not be centered at startTilt within tolerance ({tgtAlignTol} nm) after 2 attempts.")
+                log(f"WARNING: Target alignment error ({round(tryY)} nm) exceeds tolerance ({tgtAlignTol} nm).")
+            if not converged:                                                                   # target could not be centered within tolerance
+                log(f"WARNING: Target [{str(i + 1).zfill(3)}] could not be centered at startTilt within tolerance ({tgtAlignTol} nm) (best: {round(bestErr)} nm).")
+                if bestIS is not None and bestErr < np.inf:
+                    sem.GoToLowDoseArea(tgt["LDArea"])                                          # same area the value was read in, so SetImageShift restores the position it measured
+                    sem.SetImageShift(float(bestIS[0]), float(bestIS[1]))                       # fall back to the closest attempt instead of the last one
                 if i == 0:
                     log("WARNING: Continuing with the tracking target despite the large alignment error.")
                 else:
@@ -1988,6 +2334,7 @@ if not recover:
 
 ### Start tilt
     log("Start tilt series...", style=1)
+    logTiltScheme()                                                                             # the whole angle order up front, before the first image of this run
     log(f"Tilt step 1 out of {int((maxTilt - minTilt) / step + 1)} ({startTilt} deg)...")
     sem.SetStatusLine(1, f"Tilt step: 1 / {int((maxTilt - minTilt) / step + 1)}")
 
@@ -2190,6 +2537,8 @@ else:
 
 
 ### Tilt series
+if recover:
+    logTiltScheme(resume["sec"])                                                                # a resumed run reaches the loop directly; a fresh one logged it before its start tilt image
 for i in range(startstep, int(np.ceil(branchsteps))):
     for j in range(substep[0], groupSize):
         plustilt += step
@@ -2206,7 +2555,6 @@ for i in range(startstep, int(np.ceil(branchsteps))):
         sem.SetStatusLine(1, f"Tilt step: {tiltStepCounter} / {int((maxTilt - minTilt) / step + 1)}")
         Tilt(minustilt)
     substep = [0, 0]                                                                            # reset sub steps after recovery
-    if coldFEG: checkColdFEG()                                                                  # check for flashing at the end of each step
 
 ### Finish
 sem.ClearStatusLine(0)
@@ -2219,8 +2567,15 @@ sem.CloseFile()
 updateTargets(runFileName, targets)
 
 # Format final tilt stacks
+# With trackInView the tracking series has no frames, so its .mrc is the only copy of that data - it must not be
+# deleted on the strength of a frame check, and it is not something anyone reconstructs from either. It is left
+# in place and reported instead.
+trackIdx = 0 if trackInView else -1
 if delFinalStack:
-    for target in targets:
+    for pos, target in enumerate(targets):
+        if pos == trackIdx:
+            log(f"NOTE: {target['tsfile']} is the tracking series, which is kept even with delFinalStack (it has no frames to regenerate it from).")
+            continue
         if checkFrames(target["tsfile"]):
             os.remove(target["tsfile"])
             log(f"NOTE: {target['tsfile']} was deleted. Please use saved frames to generate the tilt series.")
@@ -2241,6 +2596,6 @@ if recoverInput == 1:
     perTime = f"since recovery: {perTime}"
 log(datetime.now().strftime("%d.%m.%Y %H:%M:%S"))
 log(f"##### All tilt series completed in {totalTime} min ({perTime} min per tilt series) #####", color=3, style=1)
-sem.SaveLog()
+saveLog()
 
 sem.Exit()
